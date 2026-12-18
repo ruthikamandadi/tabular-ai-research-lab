@@ -294,7 +294,7 @@ export default function ModelLab() {
         // Clear status refresh error if polling succeeded
         setError(prev => (prev && prev.includes('Could not refresh training status') ? null : prev));
 
-        if (['completed', 'failed', 'cancelled', 'failed: server restarted'].includes(job.status)) {
+        if (job.status === 'completed' || job.status === 'cancelled' || job.status?.startsWith('failed')) {
           if (pollingRef.current[expId]) {
             clearInterval(pollingRef.current[expId]);
             delete pollingRef.current[expId];
@@ -302,6 +302,17 @@ export default function ModelLab() {
         }
       } catch (err) {
         if (unmountedRef.current) return;
+
+        const httpStatus = err.response?.status;
+        if (httpStatus && httpStatus >= 400 && httpStatus < 500) {
+          if (pollingRef.current[expId]) {
+            clearInterval(pollingRef.current[expId]);
+            delete pollingRef.current[expId];
+          }
+          const detail = err.response?.data?.detail || err.message;
+          setError(`Could not refresh training status: ${detail}`);
+          return;
+        }
 
         const retries = (retryCountsRef.current[expId] || 0) + 1;
         retryCountsRef.current[expId] = retries;

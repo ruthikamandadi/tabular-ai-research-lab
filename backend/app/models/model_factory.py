@@ -5,8 +5,12 @@ All models implement a common interface: fit, predict, predict_proba, save, load
 import numpy as np
 import time
 import joblib
+import importlib
 import importlib.util
+import logging
 from typing import Dict, Any, List, Optional
+
+logger = logging.getLogger(__name__)
 
 XGBOOST_AVAILABLE = importlib.util.find_spec("xgboost") is not None
 
@@ -18,6 +22,48 @@ TensorDataset = None
 TabNetClassifier = None
 TabNetRegressor = None
 rtdl_revisiting_models = None
+_IMPORT_CHECK_CACHE: Dict[str, tuple[bool, Optional[str]]] = {}
+
+
+def check_package_importable(module_name: str, refresh: bool = False) -> tuple[bool, Optional[str]]:
+    """Verify module is both discoverable and importable without DLL/compatibility errors."""
+    if not refresh and module_name in _IMPORT_CHECK_CACHE:
+        return _IMPORT_CHECK_CACHE[module_name]
+    try:
+        if importlib.util.find_spec(module_name) is None:
+            res = (False, f"Package '{module_name}' is not installed.")
+            _IMPORT_CHECK_CACHE[module_name] = res
+            return res
+        importlib.import_module(module_name)
+        res = (True, None)
+        _IMPORT_CHECK_CACHE[module_name] = res
+        return res
+    except Exception as exc:
+        logger.warning("Package '%s' failed to import: %s", module_name, exc)
+        res = (False, f"Package '{module_name}' failed to load: {exc}")
+        _IMPORT_CHECK_CACHE[module_name] = res
+        return res
+
+
+def is_torch_available(refresh: bool = False) -> bool:
+    ok, _ = check_package_importable("torch", refresh=refresh)
+    return ok
+
+
+def is_tabnet_available(refresh: bool = False) -> bool:
+    if not is_torch_available(refresh=refresh):
+        return False
+    ok, _ = check_package_importable("pytorch_tabnet", refresh=refresh)
+    return ok
+
+
+def is_ft_transformer_available(refresh: bool = False) -> bool:
+    if not is_torch_available(refresh=refresh):
+        return False
+    ok, _ = check_package_importable("rtdl_revisiting_models", refresh=refresh)
+    return ok
+
+
 TORCH_AVAILABLE = importlib.util.find_spec("torch") is not None
 TABNET_AVAILABLE = TORCH_AVAILABLE and importlib.util.find_spec("pytorch_tabnet") is not None
 FT_TRANSFORMER_AVAILABLE = TORCH_AVAILABLE and importlib.util.find_spec("rtdl_revisiting_models") is not None
@@ -199,7 +245,8 @@ class PyTorchMLPWrapper:
             y_t = torch.tensor(y_train, dtype=torch.float32).unsqueeze(1)
 
         dataset = TensorDataset(X_t, y_t)
-        loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
+        drop_last = len(X_train) > batch_size and (len(X_train) % batch_size == 1)
+        loader = DataLoader(dataset, batch_size=batch_size, shuffle=True, drop_last=drop_last)
 
         has_val = X_val is not None and y_val is not None
         if has_val:
@@ -306,6 +353,7 @@ class PyTorchMLPWrapper:
 
     @classmethod
     def load(cls, path: str) -> "PyTorchMLPWrapper":
+        _load_torch()
         state = torch.load(path, map_location="cpu", weights_only=False)
         obj = cls(state["task_type"], state["config"])
         obj.n_classes = state["n_classes"]
@@ -320,8 +368,12 @@ class PyTorchMLPWrapper:
 
 class TabNetModelWrapper:
     def __init__(self, task_type, config):
-        if not TABNET_AVAILABLE:
-            raise RuntimeError("TabNet requires torch and pytorch-tabnet. Install with: pip install pytorch-tabnet")
+        if not is_tabnet_available():
+            _, err = check_package_importable("torch")
+            if err:
+                raise RuntimeError(err)
+            _, tabnet_err = check_package_importable("pytorch_tabnet")
+            raise RuntimeError(tabnet_err or "TabNet requires torch and pytorch-tabnet. Install with: pip install pytorch-tabnet")
         _load_torch()
         self.task_type = task_type
         self.config = config
@@ -377,6 +429,7 @@ class TabNetModelWrapper:
         virtual_batch_size = min(128, effective_batch_size)
         while effective_batch_size % virtual_batch_size:
             virtual_batch_size -= 1
+        drop_last = len(X_train) > effective_batch_size and (len(X_train) % effective_batch_size == 1)
         self.estimator.fit(
             np.asarray(X_train, dtype=np.float32),
             y_train_fit,
@@ -389,25 +442,28 @@ class TabNetModelWrapper:
             patience=int(self.config.get("patience", 10)),
             batch_size=effective_batch_size,
             virtual_batch_size=virtual_batch_size,
-            drop_last=False,
+            drop_last=drop_last,
             callbacks=[callback],
         )
         self.training_history = callback.history
         return {"train_duration_s": time.time() - started, "training_history": self.training_history}
 
     def predict(self, X):
+        _load_torch()
         prediction = self.estimator.predict(np.asarray(X, dtype=np.float32))
         return np.asarray(prediction).reshape(-1)
 
     def predict_proba(self, X):
         if self.task_type in ("regression", "time_series"):
             return None
+        _load_torch()
         return self.estimator.predict_proba(np.asarray(X, dtype=np.float32))
 
     def feature_importances(self):
         return getattr(self.estimator, "feature_importances_", None)
 
     def explain(self, X):
+        _load_torch()
         return self.estimator.explain(np.asarray(X, dtype=np.float32))
 
     def save(self, path):
@@ -429,8 +485,12 @@ class TabNetModelWrapper:
 
 class FTTransformerModelWrapper:
     def __init__(self, task_type, config):
-        if not FT_TRANSFORMER_AVAILABLE:
-            raise RuntimeError("FT-Transformer requires torch and rtdl-revisiting-models. Install with: pip install rtdl-revisiting-models")
+        if not is_ft_transformer_available():
+            _, err = check_package_importable("torch")
+            if err:
+                raise RuntimeError(err)
+            _, rtdl_err = check_package_importable("rtdl_revisiting_models")
+            raise RuntimeError(rtdl_err or "FT-Transformer requires torch and rtdl-revisiting-models. Install with: pip install rtdl-revisiting-models")
         _load_torch()
         self.task_type = task_type
         self.config = config
@@ -520,16 +580,18 @@ class FTTransformerModelWrapper:
         return {"train_duration_s": time.time() - started, "training_history": self.training_history}
 
     def predict(self, X):
+        _load_torch()
         self.model.eval()
         with torch.no_grad():
             logits = self._forward(torch.tensor(np.asarray(X), dtype=torch.float32).to(self.device))
-        if self.task_type != "regression":
+        if self.task_type not in ("regression", "time_series"):
             return logits.argmax(dim=1).cpu().numpy()
         return logits.squeeze(-1).cpu().numpy()
 
     def predict_proba(self, X):
         if self.task_type in ("regression", "time_series"):
             return None
+        _load_torch()
         self.model.eval()
         with torch.no_grad():
             logits = self._forward(torch.tensor(np.asarray(X), dtype=torch.float32).to(self.device))
@@ -541,6 +603,7 @@ class FTTransformerModelWrapper:
         return None
 
     def save(self, path):
+        _load_torch()
         training_device = self.device
         self.model.to(torch.device("cpu"))
         joblib.dump(self, path)
@@ -548,6 +611,7 @@ class FTTransformerModelWrapper:
 
     @classmethod
     def load(cls, path):
+        _load_torch()
         model = joblib.load(path)
         model.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         model.model.to(model.device)
@@ -646,7 +710,11 @@ def get_available_models() -> List[Dict]:
                 {"name": "subsample", "label": "Subsample", "type": "float", "default": 0.8, "min": 0.1, "max": 1.0},
             ],
         })
-    if not TORCH_AVAILABLE:
+    torch_ok = is_torch_available()
+    tabnet_ok = is_tabnet_available()
+    ft_ok = is_ft_transformer_available()
+
+    if not torch_ok:
         models = [model for model in models if model["id"] != "pytorch_mlp"]
     else:
         torch_module = _load_torch()
@@ -654,7 +722,7 @@ def get_available_models() -> List[Dict]:
             if model["id"] == "pytorch_mlp":
                 model["device"] = "CUDA" if torch_module.cuda.is_available() else "CPU"
         deep_tasks = ["binary_classification", "multiclass_classification", "regression", "time_series"]
-        if TABNET_AVAILABLE:
+        if tabnet_ok:
             models.append({
                 "id": "tabnet",
                 "name": "TabNet",
@@ -671,7 +739,7 @@ def get_available_models() -> List[Dict]:
                     {"name": "learning_rate", "label": "Learning Rate", "type": "float", "default": 0.02, "min": 0.0001, "max": 0.1},
                 ],
             })
-        if FT_TRANSFORMER_AVAILABLE:
+        if ft_ok:
             models.append({
                 "id": "ft_transformer",
                 "name": "FT-Transformer",
@@ -802,14 +870,23 @@ def build_model(model_id: str, task_type: str, model_config: Dict[str, Any]):
         return SklearnModelWrapper(est, task_type)
 
     elif model_id == "pytorch_mlp":
-        if not TORCH_AVAILABLE:
-            raise RuntimeError("The MLP model requires torch. Install with: pip install torch")
+        ok, err = check_package_importable("torch")
+        if not ok:
+            raise RuntimeError(err or "The MLP model requires torch. Install with: pip install torch")
         return PyTorchMLPWrapper(task_type, model_config)
 
-    elif model_id == "tabnet" and TABNET_AVAILABLE:
+    elif model_id == "tabnet":
+        if not is_tabnet_available():
+            _, err = check_package_importable("torch")
+            _, tab_err = check_package_importable("pytorch_tabnet")
+            raise RuntimeError(err or tab_err or "TabNet requires torch and pytorch-tabnet.")
         return TabNetModelWrapper(task_type, model_config)
 
-    elif model_id == "ft_transformer" and FT_TRANSFORMER_AVAILABLE:
+    elif model_id == "ft_transformer":
+        if not is_ft_transformer_available():
+            _, err = check_package_importable("torch")
+            _, rtdl_err = check_package_importable("rtdl_revisiting_models")
+            raise RuntimeError(err or rtdl_err or "FT-Transformer requires torch and rtdl-revisiting-models.")
         return FTTransformerModelWrapper(task_type, model_config)
 
     else:
@@ -818,13 +895,20 @@ def build_model(model_id: str, task_type: str, model_config: Dict[str, Any]):
 
 def load_model_wrapper(path: str, model_type: str):
     if model_type == "pytorch_mlp":
+        ok, err = check_package_importable("torch")
+        if not ok:
+            raise RuntimeError(err or "This experiment requires torch. Install it with: pip install torch")
         return PyTorchMLPWrapper.load(path)
     if model_type == "tabnet":
-        if not TABNET_AVAILABLE:
-            raise RuntimeError("This experiment requires pytorch-tabnet. Install it with: pip install pytorch-tabnet")
+        if not is_tabnet_available():
+            _, err = check_package_importable("torch")
+            _, tab_err = check_package_importable("pytorch_tabnet")
+            raise RuntimeError(err or tab_err or "This experiment requires pytorch-tabnet. Install it with: pip install pytorch-tabnet")
         return TabNetModelWrapper.load(path)
     if model_type == "ft_transformer":
-        if not FT_TRANSFORMER_AVAILABLE:
-            raise RuntimeError("This experiment requires rtdl-revisiting-models. Install it with: pip install rtdl-revisiting-models")
+        if not is_ft_transformer_available():
+            _, err = check_package_importable("torch")
+            _, rtdl_err = check_package_importable("rtdl_revisiting_models")
+            raise RuntimeError(err or rtdl_err or "This experiment requires rtdl-revisiting-models. Install it with: pip install rtdl-revisiting-models")
         return FTTransformerModelWrapper.load(path)
     return SklearnModelWrapper.load(path)

@@ -569,16 +569,19 @@ def _validate_target(df: pd.DataFrame, target_column: str, task_type: Optional[s
     if len(df) < 20:
         raise HTTPException(400, "Dataset must contain at least 20 rows.")
 
+    from app.preprocessing.pipeline import _is_identifier_name
+
     target = df[target_column]
     unique_count = target.nunique(dropna=True)
     unique_ratio = unique_count / max(len(target), 1)
-    if target_column.lower().endswith("_id") or target_column.lower() == "id" or unique_ratio > 0.95:
+    is_numeric = pd.api.types.is_numeric_dtype(target)
+    if _is_identifier_name(target_column) or (not is_numeric and unique_ratio > 0.95):
         raise HTTPException(400, f"Target column '{target_column}' appears to be an identifier.")
 
     if task_type in ("binary_classification", "multiclass_classification"):
         if not 2 <= unique_count <= 50:
             raise HTTPException(400, "Classification target must have between 2 and 50 unique values.")
-    elif task_type in ("regression", "time_series") and not pd.api.types.is_numeric_dtype(target):
+    elif task_type in ("regression", "time_series") and not is_numeric:
         label = "Time-series" if task_type == "time_series" else "Regression"
         raise HTTPException(400, f"{label} target must contain numeric values.")
 
@@ -683,6 +686,9 @@ def download_dataset(dataset_id: str, request: Request, db: Session = Depends(ge
 @router.get("/sample/list")
 def list_sample_datasets():
     """List available sample datasets."""
+    if not any(SAMPLE_DIR.glob("*.csv")):
+        from app.main import ensure_sample_datasets
+        ensure_sample_datasets()
     samples = []
     for f in SAMPLE_DIR.glob("*.csv"):
         size = f.stat().st_size
@@ -704,6 +710,10 @@ async def load_sample_dataset(filename: str, request: Request, db: Session = Dep
     """Load a sample dataset into the system."""
     safe_fn = _safe_filename(filename)
     sample_path = SAMPLE_DIR / safe_fn
+
+    if not sample_path.exists():
+        from app.main import ensure_sample_datasets
+        ensure_sample_datasets()
 
     if not sample_path.exists():
         raise HTTPException(404, f"Sample file '{filename}' not found.")

@@ -1,6 +1,9 @@
 import axios from 'axios';
 
-export const API_BASE = (import.meta.env.VITE_API_URL || '') + '/api';
+const rawApiUrl = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
+export const API_BASE = rawApiUrl
+  ? (rawApiUrl.endsWith('/api') ? rawApiUrl : `${rawApiUrl}/api`)
+  : '/api';
 
 const TOKEN_KEY = 'tabular_session_token';
 
@@ -172,6 +175,8 @@ export const deleteExperiment = (id) => api.delete(`/experiments/${id}`);
 export const predictSingle = (experimentId, features) =>
   api.post(`/models/${experimentId}/predict-single`, { features });
 export const getModelSchema = (experimentId) => api.get(`/models/${experimentId}/schema`);
+export const getPredictionHistory = (experimentId) => api.get(`/models/${experimentId}/history`);
+export const getAllPredictionHistory = () => api.get('/models/history/all');
 export const predictCsv = (experimentId, file) => {
   const form = new FormData();
   form.append('file', file);

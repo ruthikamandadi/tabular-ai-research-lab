@@ -329,6 +329,8 @@ def get_explanations(experiment_id: str, request: Request, db: Session = Depends
             str(artifact_dir / model_file),
             meta.get("model_type", "sklearn"),
         )
+    except (RuntimeError, OSError, ModuleNotFoundError, ImportError) as e:
+        raise HTTPException(400, str(e)) from e
     except Exception as e:
         raise HTTPException(500, f"Failed to load model artifacts: {e}")
 

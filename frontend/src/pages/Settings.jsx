@@ -224,10 +224,10 @@ export default function SettingsPage() {
           <h2 className="section-title">Application Limits</h2>
           <div className="space-y-2 text-sm text-slate-600">
             <div className="flex justify-between py-2 border-b border-slate-100">
-              <span>Max upload size</span><span className="font-medium">200 MB</span>
+              <span>Max upload size</span><span className="font-medium">{storage?.max_upload_mb ?? 25} MB</span>
             </div>
             <div className="flex justify-between py-2 border-b border-slate-100">
-              <span>Max training rows</span><span className="font-medium">100,000</span>
+              <span>Max training rows</span><span className="font-medium">{(storage?.max_train_rows ?? 20000).toLocaleString()}</span>
             </div>
             <div className="flex justify-between py-2 border-b border-slate-100">
               <span>Max categories (OHE)</span><span className="font-medium">50</span>

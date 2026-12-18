@@ -2,19 +2,24 @@
 FastAPI main application entry point.
 """
 import os
+import threading
+import logging
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
-from app.core.config import APP_TITLE, APP_VERSION
-from app.core.database import init_db
+from app.core.config import APP_TITLE, APP_VERSION, FRONTEND_ORIGINS
+from app.core.database import init_db, check_db_health
 from app.api import datasets, experiments, kaggle, predictions, reports, settings
 from app.core import auth
 
+logger = logging.getLogger(__name__)
+
 cors_origins_env = os.getenv("CORS_ORIGINS")
 if cors_origins_env:
-    cors_origins = [origin.strip() for origin in cors_origins_env.split(",") if origin.strip()]
+    cors_origins = [origin.strip().rstrip("/") for origin in cors_origins_env.split(",") if origin.strip()]
 else:
-    cors_origins = ["http://localhost:5173", "http://127.0.0.1:5173"]
+    cors_origins = list(FRONTEND_ORIGINS)
 
 app = FastAPI(title=APP_TITLE, version=APP_VERSION, docs_url="/api/docs", redoc_url="/api/redoc")
 
@@ -42,11 +47,22 @@ def root():
     return {"status": "ok"}
 
 
+_SAMPLE_LOCK = threading.Lock()
+
+
 @app.on_event("startup")
 def startup_event():
-    init_db()
-    _mark_interrupted_experiments_on_startup()
-    _create_sample_datasets()
+    if init_db():
+        _mark_interrupted_experiments_on_startup()
+    else:
+        logger.warning("Database unavailable during startup; health check will report 503 until reachable.")
+    # Generate sample CSVs in background so Render cold starts bind $PORT immediately
+    threading.Thread(target=ensure_sample_datasets, daemon=True).start()
+
+
+def ensure_sample_datasets():
+    with _SAMPLE_LOCK:
+        _create_sample_datasets()
 
 
 def _mark_interrupted_experiments_on_startup():
@@ -129,12 +145,26 @@ def _create_sample_datasets():
         df["price_usd"] = price.astype(int)
         df.to_csv(SAMPLE_DIR / "house_prices.csv", index=False)
 
-    # Sample 3: Iris-like flower classification (multiclass)
+    # Sample 3: Iris-like flower classification (multiclass) without importing sklearn at startup
     if not (SAMPLE_DIR / "iris_like.csv").exists():
-        from sklearn.datasets import load_iris
-        iris = load_iris(as_frame=True)
-        df = iris.frame
-        df["target"] = iris.target_names[iris.target]
+        species = ["setosa", "versicolor", "virginica"]
+        rows_per_cls = 50
+        dfs = []
+        means = [
+            (5.0, 3.4, 1.5, 0.2),
+            (5.9, 2.8, 4.3, 1.3),
+            (6.6, 3.0, 5.5, 2.0),
+        ]
+        for idx, name in enumerate(species):
+            m = means[idx]
+            dfs.append(pd.DataFrame({
+                "sepal length (cm)": np.round(np.random.normal(m[0], 0.35, rows_per_cls), 1),
+                "sepal width (cm)": np.round(np.random.normal(m[1], 0.35, rows_per_cls), 1),
+                "petal length (cm)": np.round(np.random.normal(m[2], 0.35, rows_per_cls), 1),
+                "petal width (cm)": np.round(np.random.normal(m[3], 0.20, rows_per_cls), 1),
+                "target": name,
+            }))
+        df = pd.concat(dfs, ignore_index=True)
         df.to_csv(SAMPLE_DIR / "iris_like.csv", index=False)
 
     # Sample 4: Customer churn (binary classification with more features)
@@ -189,8 +219,21 @@ def _create_sample_datasets():
 
 @app.get("/api/health")
 def health_check():
+    db_ok, db_err = check_db_health()
+    if not db_ok:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "error",
+                "database": "unavailable",
+                "detail": db_err,
+                "version": APP_VERSION,
+                "service": APP_TITLE,
+            },
+        )
     return {
         "status": "ok",
+        "database": "ok",
         "version": APP_VERSION,
         "service": APP_TITLE,
     }

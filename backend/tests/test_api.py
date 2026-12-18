@@ -1629,3 +1629,596 @@ def test_light_mode_disabled_models(monkeypatch, client):
     assert "not available in light mode" in res.json()["detail"].lower()
 
 
+def test_column_detection_and_profiler_distinguish_ids_floats_and_categories():
+    import numpy as np
+    import pandas as pd
+    from app.preprocessing.pipeline import detect_column_types
+    from app.services.profiler import profile_dataset
+
+    rows = 60
+    df = pd.DataFrame({
+        "customer_id": [f"CUST{i:04d}" for i in range(rows)],
+        "monthly_charges": np.round(np.linspace(20.05, 119.95, rows), 2),
+        "contract_type": ["month-to-month", "one-year", "two-year"] * (rows // 3),
+        "feedback": [f"Customer described detailed onboarding experience number {i}" for i in range(rows)],
+        "signup_date": pd.date_range("2025-01-01", periods=rows).astype(str),
+        "churn": ["Yes" if i % 2 == 0 else "No" for i in range(rows)],
+    })
+    detected = detect_column_types(df)
+    assert detected["customer_id"] == "identifier"
+    assert detected["monthly_charges"] == "numeric"
+    assert detected["contract_type"] == "categorical"
+    assert detected["feedback"] == "text"
+    assert detected["signup_date"] == "date"
+
+    profile = profile_dataset(df)
+    by_name = {c["name"]: c for c in profile["columns"]}
+    assert by_name["contract_type"]["inferred_type"] == "categorical"
+    assert by_name["signup_date"]["inferred_type"] == "datetime"
+    assert by_name["monthly_charges"]["inferred_type"] == "numeric"
+
+
+def test_xgboost_schema_single_batch_prediction_validation_and_history(client):
+    import numpy as np
+
+    rows = [
+        {
+            "customer_id": f"CUST{i:04d}",
+            "tenure_months": (i % 48) + 1,
+            "monthly_charges": round(30.0 + (i * 1.13), 2),
+            "contract_type": ["month-to-month", "one-year", "two-year"][i % 3],
+            "internet_service": ["fiber", "DSL", "no"][i % 3],
+            "support_calls": i % 5,
+            "churn": "Yes" if (i % 3 == 0 and (i % 5) >= 2) else "No",
+        }
+        for i in range(80)
+    ]
+    dataset = upload_dataset(client, "churn_debug_test.csv", rows)
+
+    exp_res = client.post(
+        "/api/experiments",
+        json={
+            "dataset_id": dataset["id"],
+            "target_column": "churn",
+            "task_type": "binary_classification",
+            "model_id": "xgboost",
+            "model_config": {"n_estimators": 20, "max_depth": 3},
+            "preprocessing_config": {
+                "test_size": 0.2,
+                "categorical_imputer": "constant",
+                "categorical_encoding": "onehot",
+                "drop_identifiers": True,
+            },
+            "random_seed": 42,
+        },
+    )
+    assert exp_res.status_code == 200, exp_res.text
+    exp_id = exp_res.json()["experiment_id"]
+
+    status = None
+    for _ in range(80):
+        status = client.get(f"/api/experiments/{exp_id}/status").json()
+        if status["status"] in ("completed", "failed"):
+            break
+        time.sleep(0.1)
+    assert status["status"] == "completed", status
+
+    # Schema should drop customer_id, retain monthly_charges, and expose dropdown options
+    schema_res = client.get(f"/api/models/{exp_id}/schema")
+    assert schema_res.status_code == 200, schema_res.text
+    schema_data = schema_res.json()
+    cols = {f["column"]: f for f in schema_data["input_schema"]}
+    assert "customer_id" not in cols
+    assert "monthly_charges" in cols
+    assert cols["monthly_charges"]["input_type"] == "number"
+    assert cols["contract_type"]["input_type"] == "select"
+    assert set(cols["contract_type"]["options"]) == {"month-to-month", "one-year", "two-year"}
+
+    # Single prediction with valid payload succeeds
+    valid_pred = client.post(
+        f"/api/models/{exp_id}/predict-single",
+        json={
+            "features": {
+                "tenure_months": 12,
+                "monthly_charges": 79.5,
+                "contract_type": "month-to-month",
+                "internet_service": "fiber",
+                "support_calls": 3,
+            }
+        },
+    )
+    assert valid_pred.status_code == 200, valid_pred.text
+    pred_body = valid_pred.json()
+    assert pred_body["prediction"] in ("No", "Yes")
+    assert set(pred_body["class_probabilities"].keys()) == {"No", "Yes"}
+
+    # Invalid numeric input like "int64" returns clear HTTP 400 (never HTTP 500)
+    bad_pred = client.post(
+        f"/api/models/{exp_id}/predict-single",
+        json={"features": {"tenure_months": "int64", "contract_type": "month-to-month"}},
+    )
+    assert bad_pred.status_code == 400
+    assert "tenure_months" in bad_pred.json()["detail"]
+
+    # Optional/empty inputs are cleanly imputed
+    empty_pred = client.post(
+        f"/api/models/{exp_id}/predict-single",
+        json={"features": {"tenure_months": ""}},
+    )
+    assert empty_pred.status_code == 200, empty_pred.text
+    assert len(empty_pred.json()["warnings"]) == 1
+
+    # Batch CSV with extra column + target column works and preserves extra column
+    batch_rows = [
+        {
+            "extra_note": "vip",
+            "tenure_months": 10,
+            "monthly_charges": 65.0,
+            "contract_type": "two-year",
+            "internet_service": "DSL",
+            "support_calls": 0,
+            "churn": "No",
+        },
+        {
+            "extra_note": "new",
+            "tenure_months": 2,
+            "monthly_charges": 95.0,
+            "contract_type": "month-to-month",
+            "internet_service": "fiber",
+            "support_calls": 4,
+            "churn": "Yes",
+        },
+    ]
+    batch_res = client.post(
+        f"/api/models/{exp_id}/predict-csv",
+        files={"file": ("batch.csv", make_csv(batch_rows), "text/csv")},
+    )
+    assert batch_res.status_code == 200, batch_res.text
+    parsed_out = pd.read_csv(io.BytesIO(batch_res.content))
+    assert list(parsed_out["extra_note"]) == ["vip", "new"]
+    assert "churn" not in parsed_out.columns
+    assert "prediction" in parsed_out.columns
+    assert len(parsed_out) == 2
+
+    # Batch CSV with missing required column returns HTTP 400
+    missing_col_res = client.post(
+        f"/api/models/{exp_id}/predict-csv",
+        files={"file": ("bad.csv", make_csv([{"tenure_months": 5}]), "text/csv")},
+    )
+    assert missing_col_res.status_code == 400
+
+    # Batch CSV with invalid numeric returns HTTP 400 (not 500)
+    bad_num_rows = [dict(batch_rows[0], tenure_months="not_a_number")]
+    bad_num_res = client.post(
+        f"/api/models/{exp_id}/predict-csv",
+        files={"file": ("badnum.csv", make_csv(bad_num_rows), "text/csv")},
+    )
+    assert bad_num_res.status_code == 400
+
+    # Prediction history records both single and batch predictions
+    hist_res = client.get(f"/api/models/{exp_id}/history")
+    assert hist_res.status_code == 200, hist_res.text
+    hist = hist_res.json()
+    assert len(hist) >= 3
+    modes = {item["mode"] for item in hist}
+    assert {"single", "batch"} <= modes
+
+
+def test_regression_metrics_includes_mse():
+    import numpy as np
+    from app.evaluation.metrics import compute_metrics
+
+    y_true = np.array([1.0, 2.0, 3.0, 4.0])
+    y_pred = np.array([1.0, 3.0, 3.0, 5.0])
+    metrics = compute_metrics(y_true, y_pred, None, "regression")
+    assert set(["mae", "mse", "rmse", "r2"]) <= metrics.keys()
+    assert metrics["mse"] == pytest.approx(0.5, abs=1e-6)
+
+
+def test_deep_models_available_save_reload_and_predict(tmp_path):
+    import numpy as np
+    import app.models.model_factory as mf
+
+    if not (mf.is_torch_available() and mf.is_tabnet_available() and mf.is_ft_transformer_available()):
+        pytest.skip("PyTorch / TabNet / FT-Transformer unavailable in this Python environment")
+
+    rng = np.random.RandomState(42)
+    X_tr = rng.randn(48, 5).astype(np.float32)
+    X_val = rng.randn(16, 5).astype(np.float32)
+    X_te = rng.randn(8, 5).astype(np.float32)
+    y_bin_tr = (X_tr[:, 0] > 0).astype(int)
+    y_bin_val = (X_val[:, 0] > 0).astype(int)
+    y_ts_tr = (X_tr[:, 0] * 3.5 + 10.0).astype(np.float32)
+    y_ts_val = (X_val[:, 0] * 3.5 + 10.0).astype(np.float32)
+
+    for model_id, task, yt, yv in [
+        ("tabnet", "binary_classification", y_bin_tr, y_bin_val),
+        ("ft_transformer", "binary_classification", y_bin_tr, y_bin_val),
+        ("ft_transformer", "time_series", y_ts_tr, y_ts_val),
+        ("pytorch_mlp", "binary_classification", y_bin_tr, y_bin_val),
+    ]:
+        model = mf.build_model(model_id, task, {"max_epochs": 2, "epochs": 2, "batch_size": 16, "patience": 2})
+        model.fit(X_tr, yt, X_val, y_val=yv)
+        preds = model.predict(X_te)
+        ext = "pt" if model_id == "pytorch_mlp" else "pkl"
+        save_path = str(tmp_path / f"{model_id}_{task}.{ext}")
+        model.save(save_path)
+
+        # Simulate fresh process where module-level torch hasn't been cached yet
+        mf.torch = None
+        reloaded = mf.load_model_wrapper(save_path, model_id)
+        reloaded_preds = reloaded.predict(X_te)
+        assert np.allclose(preds, reloaded_preds)
+        if task == "time_series":
+            # Verify continuous regression predictions (not argmax integers)
+            assert np.std(reloaded_preds) > 0.01
+
+
+def test_boolean_and_numeric_categorical_prediction_parity(client):
+    rows = [
+        {
+            "tenure": 5 + i,
+            "is_vip": bool(i % 2 == 0),
+            "tier_code": (i % 3) + 1,
+            "plan": ["basic", "pro", "enterprise"][i % 3],
+            "churn": "Yes" if (i % 2 == 0 and (i % 3) == 0) else "No",
+        }
+        for i in range(60)
+    ]
+    dataset = upload_dataset(client, "bool_intcat_test.csv", rows)
+
+    exp_res = client.post(
+        "/api/experiments",
+        json={
+            "dataset_id": dataset["id"],
+            "target_column": "churn",
+            "task_type": "binary_classification",
+            "model_id": "random_forest",
+            "model_config": {"n_estimators": 15, "max_depth": 4},
+            "preprocessing_config": {
+                "test_size": 0.2,
+                "categorical_encoding": "onehot",
+                "column_types": {"tier_code": "categorical"},
+            },
+            "random_seed": 42,
+        },
+    )
+    assert exp_res.status_code == 200, exp_res.text
+    exp_id = exp_res.json()["experiment_id"]
+
+    status = None
+    for _ in range(60):
+        status = client.get(f"/api/experiments/{exp_id}/status").json()
+        if status["status"] in ("completed", "failed"):
+            break
+        time.sleep(0.1)
+    assert status["status"] == "completed", status
+
+    schema = client.get(f"/api/models/{exp_id}/schema").json()
+    cols = {f["column"]: f for f in schema["input_schema"]}
+    assert cols["is_vip"]["input_type"] == "select"
+    assert set(cols["is_vip"]["options"]) == {"true", "false"}
+    assert cols["tier_code"]["input_type"] == "select"
+    assert set(cols["tier_code"]["options"]) == {"1", "2", "3"}
+
+    # Predict using string values from dropdowns (including "true" for bool and "2" for int category)
+    pred_res = client.post(
+        f"/api/models/{exp_id}/predict-single",
+        json={"features": {"tenure": 18, "is_vip": "true", "tier_code": "2", "plan": "pro"}},
+    )
+    assert pred_res.status_code == 200, pred_res.text
+    assert pred_res.json()["prediction"] in ("No", "Yes")
+
+    # Verify schema still works even after deleting the source dataset
+    del_res = client.delete(f"/api/datasets/{dataset['id']}")
+    assert del_res.status_code == 200
+    schema_after = client.get(f"/api/models/{exp_id}/schema")
+    assert schema_after.status_code == 200
+
+
+def test_tabnet_and_ft_transformer_end_to_end_api(client):
+    import app.models.model_factory as mf
+
+    if not (mf.is_torch_available() and mf.is_tabnet_available() and mf.is_ft_transformer_available()):
+        pytest.skip("PyTorch / TabNet / FT-Transformer unavailable in this Python environment")
+
+    rows = [
+        {
+            "f1": float(i % 10),
+            "f2": float((i * 3) % 7),
+            "cat": ["red", "blue", "green"][i % 3],
+            "target": int((i % 10) > 4),
+        }
+        for i in range(60)
+    ]
+    dataset = upload_dataset(client, "deep_models_e2e.csv", rows)
+
+    for model_id in ("tabnet", "ft_transformer"):
+        exp_res = client.post(
+            "/api/experiments",
+            json={
+                "dataset_id": dataset["id"],
+                "target_column": "target",
+                "task_type": "binary_classification",
+                "model_id": model_id,
+                "model_config": {"max_epochs": 2, "batch_size": 16, "patience": 2},
+                "preprocessing_config": {"test_size": 0.2},
+                "random_seed": 42,
+            },
+        )
+        assert exp_res.status_code == 200, exp_res.text
+        exp_id = exp_res.json()["experiment_id"]
+
+        status = None
+        for _ in range(120):
+            status = client.get(f"/api/experiments/{exp_id}/status").json()
+            if status["status"] in ("completed", "failed"):
+                break
+            time.sleep(0.25)
+        assert status["status"] == "completed", f"{model_id} failed: {status}"
+        assert "accuracy" in status["metrics"]
+
+        pred_res = client.post(
+            f"/api/models/{exp_id}/predict-single",
+            json={"features": {"f1": 7, "f2": 3, "cat": "red"}},
+        )
+        assert pred_res.status_code == 200, pred_res.text
+        assert pred_res.json()["prediction"] in ("0", "1")
+        assert "class_probabilities" in pred_res.json()
+
+        batch_res = client.post(
+            f"/api/models/{exp_id}/predict-csv",
+            files={"file": ("deep_batch.csv", make_csv(rows[:3]), "text/csv")},
+        )
+        assert batch_res.status_code == 200, batch_res.text
+
+        expl_res = client.get(f"/api/experiments/{exp_id}/explanations")
+        assert expl_res.status_code == 200, expl_res.text
+
+        html_res = client.get(f"/api/reports/{exp_id}/html")
+        assert html_res.status_code == 200, html_res.text
+
+
+def test_constant_categorical_imputer_handles_integer_categories_and_nulls(client):
+    rows = [
+        {
+            "num": 10.0 + i,
+            "tier_code": (i % 3) + 1,
+            "target": "Yes" if i % 2 == 0 else "No",
+        }
+        for i in range(40)
+    ]
+    dataset = upload_dataset(client, "const_intcat.csv", rows)
+
+    exp_res = client.post(
+        "/api/experiments",
+        json={
+            "dataset_id": dataset["id"],
+            "target_column": "target",
+            "task_type": "binary_classification",
+            "model_id": "logistic_regression",
+            "model_config": {"max_iter": 100},
+            "preprocessing_config": {
+                "test_size": 0.2,
+                "categorical_imputer": "constant",
+                "categorical_encoding": "onehot",
+                "column_types": {"tier_code": "categorical"},
+            },
+            "random_seed": 42,
+        },
+    )
+    assert exp_res.status_code == 200, exp_res.text
+    exp_id = exp_res.json()["experiment_id"]
+
+    status = None
+    for _ in range(60):
+        status = client.get(f"/api/experiments/{exp_id}/status").json()
+        if status["status"] in ("completed", "failed"):
+            break
+        time.sleep(0.1)
+    assert status["status"] == "completed", status
+
+    # Predicting with missing tier_code (imputed to 'missing') should succeed without ColumnTransformer error
+    pred_res = client.post(
+        f"/api/models/{exp_id}/predict-single",
+        json={"features": {"num": 15.0}},
+    )
+    assert pred_res.status_code == 200, pred_res.text
+    assert pred_res.json()["prediction"] in ("No", "Yes")
+
+    batch_res = client.post(
+        f"/api/models/{exp_id}/predict-csv",
+        files={
+            "file": (
+                "const_batch.csv",
+                make_csv([{"num": 15.0, "tier_code": None}, {"num": 22.0, "tier_code": 2}]),
+                "text/csv",
+            )
+        },
+    )
+    assert batch_res.status_code == 200, batch_res.text
+    out_df = pd.read_csv(io.BytesIO(batch_res.content))
+    assert len(out_df) == 2
+    assert "prediction" in out_df.columns
+
+
+def test_predictions_module_binary_multiclass_regression_and_history_e2e(client):
+    def _wait_complete(exp_id):
+        for _ in range(80):
+            st = client.get(f"/api/experiments/{exp_id}/status").json()
+            if st["status"] in ("completed", "failed"):
+                return st
+            time.sleep(0.1)
+        raise AssertionError(f"Experiment {exp_id} timed out")
+
+    # 1. Binary classification (churn: Yes/No)
+    bin_rows = [
+        {
+            "tenure": 1 + (i % 48),
+            "plan": ["basic", "pro"][i % 2],
+            "churn": "Yes" if (i % 48) < 15 else "No",
+        }
+        for i in range(50)
+    ]
+    bin_ds = upload_dataset(client, "e2e_bin_churn.csv", bin_rows)
+    assert client.post(f"/api/datasets/{bin_ds['id']}/suggest-task", json={"target_column": "churn"}).json()["suggestion"] == "binary_classification"
+    bin_exp = client.post("/api/experiments", json={
+        "dataset_id": bin_ds["id"],
+        "target_column": "churn",
+        "task_type": "binary_classification",
+        "model_id": "logistic_regression",
+        "model_config": {"max_iter": 200},
+        "preprocessing_config": {"test_size": 0.2},
+        "random_seed": 42,
+    }).json()["experiment_id"]
+    assert _wait_complete(bin_exp)["status"] == "completed"
+
+    bin_schema = client.get(f"/api/models/{bin_exp}/schema").json()
+    assert bin_schema["target_is_categorical"] is True
+    assert bin_schema["model_name"] == "Logistic Regression"
+
+    # Target column sent accidentally is excluded; missing 'plan' is imputed and listed
+    bin_single = client.post(f"/api/models/{bin_exp}/predict-single", json={
+        "features": {"tenure": 5, "churn": "Yes"}
+    })
+    assert bin_single.status_code == 200, bin_single.text
+    bs = bin_single.json()
+    assert bs["output_type"] == "class"
+    assert bs["prediction"] in ("Yes", "No")
+    assert set(bs["class_probabilities"].keys()) == {"No", "Yes"}
+    assert "plan" in bs["imputed_fields"]
+    assert any("churn" in w for w in bs["warnings"])
+
+    # Invalid numeric value returns 400
+    assert client.post(f"/api/models/{bin_exp}/predict-single", json={"features": {"tenure": "bad_num"}}).status_code == 400
+
+    # 2. Multiclass classification (3 classes)
+    mc_rows = [
+        {
+            "petal": float((i % 3) * 3 + (i % 5) * 0.1),
+            "sepal": float((i % 3) * 2 + 1.0),
+            "species": ["setosa", "versicolor", "virginica"][i % 3],
+        }
+        for i in range(60)
+    ]
+    mc_ds = upload_dataset(client, "e2e_multiclass.csv", mc_rows)
+    assert client.post(f"/api/datasets/{mc_ds['id']}/suggest-task", json={"target_column": "species"}).json()["suggestion"] == "multiclass_classification"
+    mc_exp = client.post("/api/experiments", json={
+        "dataset_id": mc_ds["id"],
+        "target_column": "species",
+        "task_type": "multiclass_classification",
+        "model_id": "random_forest",
+        "model_config": {"n_estimators": 15, "max_depth": 4},
+        "preprocessing_config": {"test_size": 0.2},
+        "random_seed": 42,
+    }).json()["experiment_id"]
+    assert _wait_complete(mc_exp)["status"] == "completed"
+
+    mc_single = client.post(f"/api/models/{mc_exp}/predict-single", json={"features": {"petal": 6.2, "sepal": 5.0}})
+    assert mc_single.status_code == 200, mc_single.text
+    mcs = mc_single.json()
+    assert mcs["output_type"] == "class"
+    assert mcs["task_type"] == "multiclass_classification"
+    assert mcs["prediction"] in {"setosa", "versicolor", "virginica"}
+    assert set(mcs["class_probabilities"].keys()) == {"setosa", "versicolor", "virginica"}
+
+    mc_batch = client.post(
+        f"/api/models/{mc_exp}/predict-csv",
+        files={"file": ("mc.csv", make_csv([
+            {"note": "row1", "petal": 0.2, "sepal": 1.0, "species": "setosa"},
+            {"note": "row2", "petal": 6.2, "sepal": 5.0, "species": "virginica"},
+        ]), "text/csv")},
+    )
+    assert mc_batch.status_code == 200, mc_batch.text
+    mc_df = pd.read_csv(io.BytesIO(mc_batch.content))
+    assert list(mc_df["note"]) == ["row1", "row2"]
+    assert "species" not in mc_df.columns
+    assert {"prediction", "prob_setosa", "prob_versicolor", "prob_virginica"} <= set(mc_df.columns)
+
+    # 3. Regression (numerical target)
+    reg_rows = [
+        {
+            "sqft": float(800 + i * 25),
+            "bedrooms": (i % 4) + 1,
+            "price": float(100000 + i * 3500 + (i % 4) * 5000),
+        }
+        for i in range(60)
+    ]
+    reg_ds = upload_dataset(client, "e2e_regression.csv", reg_rows)
+    assert client.post(f"/api/datasets/{reg_ds['id']}/suggest-task", json={"target_column": "price"}).json()["suggestion"] == "regression"
+    reg_exp = client.post("/api/experiments", json={
+        "dataset_id": reg_ds["id"],
+        "target_column": "price",
+        "task_type": "regression",
+        "model_id": "linear_regression",
+        "model_config": {},
+        "preprocessing_config": {"test_size": 0.2},
+        "random_seed": 42,
+    }).json()["experiment_id"]
+    assert _wait_complete(reg_exp)["status"] == "completed"
+
+    reg_schema = client.get(f"/api/models/{reg_exp}/schema").json()
+    assert reg_schema["target_is_categorical"] is False
+
+    reg_single = client.post(f"/api/models/{reg_exp}/predict-single", json={"features": {"sqft": 1500, "bedrooms": 3}})
+    assert reg_single.status_code == 200, reg_single.text
+    rs = reg_single.json()
+    assert rs["output_type"] == "numeric"
+    assert rs["task_type"] == "regression"
+    assert isinstance(rs["prediction"], (int, float))
+    assert "class_probabilities" not in rs
+
+    reg_batch = client.post(
+        f"/api/models/{reg_exp}/predict-csv",
+        files={"file": ("reg.csv", make_csv([
+            {"listing_id": "L1", "sqft": 1000, "bedrooms": 2, "price": 120000},
+            {"listing_id": "L2", "sqft": 2000, "bedrooms": 4, "price": 250000},
+        ]), "text/csv")},
+    )
+    assert reg_batch.status_code == 200, reg_batch.text
+    reg_df = pd.read_csv(io.BytesIO(reg_batch.content))
+    assert list(reg_df["listing_id"]) == ["L1", "L2"]
+    assert "price" not in reg_df.columns
+    assert pd.api.types.is_numeric_dtype(reg_df["prediction"])
+
+    # 4. Cross-experiment prediction history includes model, dataset, type, and timestamp
+    all_hist = client.get("/api/models/history/all")
+    assert all_hist.status_code == 200, all_hist.text
+    entries = all_hist.json()
+    exp_ids_seen = {item["experiment_id"] for item in entries}
+    assert {bin_exp, mc_exp, reg_exp} <= exp_ids_seen
+    for item in entries:
+        assert item["model_name"]
+        assert item["dataset_name"]
+        assert item["task_type"]
+        assert item["created_at"]
+
+
+def test_health_docs_db_check_and_vercel_cors(client, unauthenticated_client, monkeypatch):
+    res = client.get("/api/health")
+    assert res.status_code == 200
+    assert res.json()["status"] == "ok"
+    assert res.json()["database"] == "ok"
+
+    docs_res = client.get("/api/docs")
+    assert docs_res.status_code == 200
+
+    import app.main as main_mod
+    monkeypatch.setattr(main_mod, "check_db_health", lambda: (False, "connection refused"))
+    unhealthy = client.get("/api/health")
+    assert unhealthy.status_code == 503
+    assert unhealthy.json()["status"] == "error"
+    assert unhealthy.json()["database"] == "unavailable"
+
+    cors_res = unauthenticated_client.options(
+        "/api/auth/login",
+        headers={
+            "Origin": "https://tabular-ai-research-lab.vercel.app",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "Content-Type,Authorization",
+        },
+    )
+    assert cors_res.status_code == 200
+    assert cors_res.headers.get("access-control-allow-origin") == "https://tabular-ai-research-lab.vercel.app"
+
+

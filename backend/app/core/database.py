@@ -41,8 +41,8 @@ if DATABASE_URL_ENV:
     elif raw_url.startswith("postgresql://") and not raw_url.startswith("postgresql+"):
         raw_url = "postgresql+psycopg://" + raw_url[len("postgresql://"):]
 
-    # Ensure sslmode=require for Neon if not explicitly given
-    if "sslmode=" not in raw_url and "neon.tech" in raw_url:
+    # Ensure sslmode=require for Neon and external Render PostgreSQL if not explicitly given
+    if "sslmode=" not in raw_url and ("neon.tech" in raw_url or ".render.com" in raw_url):
         separator = "&" if "?" in raw_url else "?"
         raw_url = f"{raw_url}{separator}sslmode=require"
 
@@ -51,6 +51,7 @@ if DATABASE_URL_ENV:
         DATABASE_URL,
         pool_pre_ping=True,
         pool_recycle=300,
+        connect_args={"connect_timeout": 10},
     )
     IS_POSTGRES = True
 else:
@@ -154,8 +155,45 @@ class AuthSessionRecord(Base):
     created_at = Column(DateTime, default=lambda: datetime.now(UTC), nullable=False)
 
 
-def init_db():
-    Base.metadata.create_all(bind=engine)
+class PredictionRecord(Base):
+    __tablename__ = "predictions"
+
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    experiment_id = Column(String, nullable=False, index=True)
+    owner_id = Column(String, nullable=False, index=True)
+    mode = Column(String, nullable=False, default="single")  # single | batch
+    row_count = Column(Integer, nullable=False, default=1)
+    input_features = Column(JSON, nullable=True)
+    predicted_value = Column(String, nullable=True)
+    class_probabilities = Column(JSON, nullable=True)
+    warnings = Column(JSON, nullable=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(UTC), nullable=False)
+
+
+_DB_INITIALIZED = False
+_LAST_DB_ERROR: Optional[str] = None
+
+
+def init_db() -> bool:
+    """Create tables and run safe column migrations; retry transient serverless DB wake-ups."""
+    global _DB_INITIALIZED, _LAST_DB_ERROR
+    import time
+
+    attempts = 3 if IS_POSTGRES else 1
+    for attempt in range(1, attempts + 1):
+        try:
+            Base.metadata.create_all(bind=engine)
+            _DB_INITIALIZED = True
+            _LAST_DB_ERROR = None
+            break
+        except Exception as exc:
+            _LAST_DB_ERROR = str(exc)
+            logger.warning("Database initialization attempt %d/%d failed: %s", attempt, attempts, exc)
+            if attempt < attempts:
+                time.sleep(2)
+    else:
+        return False
+
     try:
         inspector = inspect(engine)
         dialect_name = engine.dialect.name
@@ -195,6 +233,21 @@ def init_db():
                         conn.execute(text(f"ALTER TABLE experiments ADD COLUMN {name} {sql_type}"))
     except Exception as exc:
         logger.warning("Database schema migration check warning: %s", exc)
+    return True
+
+
+def check_db_health() -> tuple[bool, Optional[str]]:
+    """Verify database connectivity (and finish deferred table init if startup hit cold-start)."""
+    if not _DB_INITIALIZED:
+        if not init_db():
+            return False, _LAST_DB_ERROR or "Database initialization failed."
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        return True, None
+    except Exception as exc:
+        logger.warning("Database health check failed: %s", exc)
+        return False, str(exc)
 
 
 def get_user_storage_bytes(owner_id: str, db: Session) -> int:
@@ -265,6 +318,8 @@ def enforce_user_quota(owner_id: str, db: Session, incoming_bytes: int = 0, keep
 
 
 def get_user_storage_summary(owner_id: str, db: Session) -> Dict[str, Any]:
+    from app.core.config import LIGHT_MODE, MAX_ROWS_TRAINING, MAX_UPLOAD_MB
+
     used_bytes = get_user_storage_bytes(owner_id, db)
     limit_bytes = MAX_USER_STORAGE_MB * 1024 * 1024
     ds_count = db.query(DatasetRecord).filter(DatasetRecord.owner_id == owner_id).count() if owner_id else 0
@@ -279,4 +334,7 @@ def get_user_storage_summary(owner_id: str, db: Session) -> Dict[str, Any]:
         "datasets_count": ds_count,
         "experiments_count": exp_count,
         "backend": "PostgreSQL (Neon)" if IS_POSTGRES else "SQLite (Local)",
+        "light_mode": LIGHT_MODE,
+        "max_upload_mb": MAX_UPLOAD_MB,
+        "max_train_rows": MAX_ROWS_TRAINING,
     }

@@ -7,9 +7,15 @@ import { LineChart, Line, Legend } from 'recharts';
 import { getReportHtmlUrl, getReportJsonUrl, getCompareUrl } from '../services/api';
 import HelpTooltip from '../components/HelpTooltip';
 
-const STATUS_COLORS = { completed: 'badge-green', failed: 'badge-red', running: 'badge-blue', pending: 'badge-yellow' };
+const STATUS_COLORS = {
+  completed: 'badge-green',
+  failed: 'badge-red',
+  'failed: server restarted': 'badge-red',
+  running: 'badge-blue',
+  pending: 'badge-yellow',
+};
 
-function ExperimentRow({ exp, onDelete, onDetails, isHighlighted }) {
+function ExperimentRow({ exp, onDelete, isHighlighted, isSelected, onToggleSelect }) {
   const [expanded, setExpanded] = useState(Boolean(isHighlighted));
 
   useEffect(() => {
@@ -18,9 +24,22 @@ function ExperimentRow({ exp, onDelete, onDetails, isHighlighted }) {
     }
   }, [isHighlighted]);
 
+  const isFailed = exp.status?.startsWith('failed');
+
   return (
     <>
       <tr className={`hover:bg-slate-50 cursor-pointer ${isHighlighted ? 'bg-blue-50/70 border-l-4 border-l-blue-500' : ''}`} onClick={() => setExpanded(!expanded)}>
+        <td className="table-td w-8" onClick={e => e.stopPropagation()}>
+          {exp.status === 'completed' && (
+            <input
+              type="checkbox"
+              checked={Boolean(isSelected)}
+              onChange={() => onToggleSelect(exp.id)}
+              className="cursor-pointer"
+              aria-label={`Select ${exp.model_name}`}
+            />
+          )}
+        </td>
         <td className="table-td">
           <div className="font-mono text-xs text-slate-400">{exp.id.slice(0, 8)}</div>
           <div className="text-sm font-medium text-slate-800">{exp.model_name}</div>
@@ -28,7 +47,7 @@ function ExperimentRow({ exp, onDelete, onDetails, isHighlighted }) {
         <td className="table-td text-sm">{exp.dataset_name}</td>
         <td className="table-td"><code className="text-xs bg-slate-100 px-1.5 py-0.5 rounded">{exp.target_column}</code></td>
         <td className="table-td text-xs text-slate-500">{exp.task_type?.replace(/_/g, ' ')}</td>
-        <td className="table-td"><span className={`badge ${STATUS_COLORS[exp.status] || 'badge-gray'}`}>{exp.status}</span></td>
+        <td className="table-td"><span className={`badge ${STATUS_COLORS[exp.status] || (isFailed ? 'badge-red' : 'badge-gray')}`}>{exp.status}</span></td>
         <td className="table-td text-xs font-mono">
           {exp.metrics && Object.entries(exp.metrics)
             .filter(([k]) => !['confusion_matrix','class_names'].includes(k))
@@ -57,7 +76,7 @@ function ExperimentRow({ exp, onDelete, onDetails, isHighlighted }) {
       </tr>
       {expanded && (
         <tr>
-          <td colSpan={8} className="bg-slate-50 border-t border-slate-100">
+          <td colSpan={9} className="bg-slate-50 border-t border-slate-100">
             <div className="p-4">
               {exp.status === 'completed' && exp.metrics && (
                 <div className="grid grid-cols-2 gap-6">
@@ -113,7 +132,7 @@ function ExperimentRow({ exp, onDelete, onDetails, isHighlighted }) {
                   </ResponsiveContainer>
                 </div>
               )}
-              {exp.status === 'failed' && (
+              {isFailed && (
                 <div className="error-box"><AlertCircle size={13} /><span>{exp.error_message || 'Training failed.'}</span></div>
               )}
             </div>
@@ -227,6 +246,7 @@ export default function Experiments() {
           <div className="overflow-x-auto">
             <table className="w-full">
               <thead><tr>
+                <th className="table-th w-8"></th>
                 <th className="table-th">Model / ID</th>
                 <th className="table-th">Dataset</th>
                 <th className="table-th">Target</th>
@@ -243,6 +263,8 @@ export default function Experiments() {
                     exp={exp}
                     onDelete={handleDelete}
                     isHighlighted={exp.id === targetId}
+                    isSelected={selected.includes(exp.id)}
+                    onToggleSelect={(id) => setSelected(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id])}
                   />
                 ))}
               </tbody>

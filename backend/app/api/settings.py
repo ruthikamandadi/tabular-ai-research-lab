@@ -117,8 +117,13 @@ def _experiment_api_accepts_time_series() -> bool:
 
 
 def _check_text_images_timeseries():
+    from app.models.model_factory import check_package_importable
+
     text_ready = _module_available("app.preprocessing.pipeline")
-    image_ready = all(_module_available(package) for package in ("PIL", "torch", "torchvision"))
+    pil_ok, _ = check_package_importable("PIL")
+    torch_ok, _ = check_package_importable("torch")
+    tv_ok, _ = check_package_importable("torchvision")
+    image_ready = pil_ok and torch_ok and tv_ok
     time_series_ready = _experiment_api_accepts_time_series()
     fully_available = text_ready and image_ready and time_series_ready
     note_parts = []
@@ -231,7 +236,10 @@ def _check_synthetic_data():
 
 
 def _check_deep_models():
-    if LIGHT_MODE:
+    from app.core.config import LIGHT_MODE as current_light_mode
+    from app.models.model_factory import check_package_importable
+
+    if current_light_mode:
         return {
             "key": "deep_models",
             "label": "TabNet and FT-Transformer",
@@ -239,22 +247,43 @@ def _check_deep_models():
             "note": "Not available in light mode.",
             "install": None,
         }
-    packages_ready = all(
-        _module_available(package)
-        for package in ("torch", "pytorch_tabnet", "rtdl_revisiting_models")
-    )
+    torch_ok, torch_err = check_package_importable("torch")
+    tabnet_ok, tabnet_err = check_package_importable("pytorch_tabnet") if torch_ok else (False, torch_err)
+    ft_ok, ft_err = check_package_importable("rtdl_revisiting_models") if torch_ok else (False, torch_err)
     registry_ready = _module_available("app.models.model_factory")
-    available = packages_ready and registry_ready
+
+    available = torch_ok and tabnet_ok and ft_ok and registry_ready
+    missing = []
+    if not torch_ok:
+        missing.append("torch")
+    if importlib.util.find_spec("pytorch_tabnet") is None:
+        missing.append("pytorch-tabnet")
+    if importlib.util.find_spec("rtdl_revisiting_models") is None:
+        missing.append("rtdl-revisiting-models")
+
+    if available:
+        note = "Both TabNet and FT-Transformer are registered, importable, and ready for classification and regression."
+        install = None
+    elif not torch_ok and importlib.util.find_spec("torch") is not None:
+        note = (
+            f"PyTorch is installed but failed to load ({torch_err}). "
+            "Check Visual C++ Redistributable or Windows Application Control policy."
+        )
+        install = None
+    else:
+        status_parts = [
+            f"TabNet: {'available' if tabnet_ok else (tabnet_err or 'unavailable')}",
+            f"FT-Transformer: {'available' if ft_ok else (ft_err or 'unavailable')}",
+        ]
+        note = ". ".join(status_parts) + "."
+        install = " ".join(missing) if missing else "torch pytorch-tabnet rtdl-revisiting-models"
+
     return {
         "key": "deep_models",
         "label": "TabNet and FT-Transformer",
         "available": available,
-        "note": (
-            "Both optional models are registered and their packages are discoverable."
-            if available
-            else "Both optional models require discoverable PyTorch, pytorch-tabnet, and rtdl-revisiting-models packages."
-        ),
-        "install": None if available else "torch pytorch-tabnet rtdl-revisiting-models",
+        "note": note,
+        "install": install,
     }
 
 

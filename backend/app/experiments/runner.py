@@ -259,7 +259,10 @@ def run_training_job(experiment_id: str, job_config: Dict[str, Any]):
 
             job_config["dataset_rows"] = len(df)
             deep_model = job_config["model_id"] in {"pytorch_mlp", "tabnet", "ft_transformer"}
-            torch_module = get_torch() if deep_model else None
+            try:
+                torch_module = get_torch() if deep_model else None
+            except Exception:
+                torch_module = None
             use_cuda = bool(torch_module and torch_module.cuda.is_available())
 
             # Sampling for Light Mode or Large Datasets
@@ -509,11 +512,15 @@ def run_training_job(experiment_id: str, job_config: Dict[str, Any]):
         except Exception as e:
             err_msg = traceback.format_exc()
             _update_job(job_id, status="failed", progress=0, message=str(e), error=err_msg)
-            exp = db.query(ExperimentRecord).filter(ExperimentRecord.id == experiment_id).first()
-            if exp:
-                exp.status = "failed"
-                exp.error_message = str(e)
-                db.commit()
+            try:
+                db.rollback()
+                exp = db.query(ExperimentRecord).filter(ExperimentRecord.id == experiment_id).first()
+                if exp:
+                    exp.status = "failed"
+                    exp.error_message = str(e)
+                    db.commit()
+            except Exception:
+                db.rollback()
         finally:
             # Memory cleanup and release lock
             try:

@@ -78,9 +78,11 @@ def compute_classification_metrics(
 
 
 def compute_regression_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> Dict[str, Any]:
+    mse = float(mean_squared_error(y_true, y_pred))
     return {
         "mae": round(float(mean_absolute_error(y_true, y_pred)), 6),
-        "rmse": round(float(np.sqrt(mean_squared_error(y_true, y_pred))), 6),
+        "mse": round(mse, 6),
+        "rmse": round(float(np.sqrt(mse)), 6),
         "r2": round(float(r2_score(y_true, y_pred)), 6),
     }
 
@@ -90,9 +92,11 @@ def compute_time_series_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> Dict[
     predicted = np.asarray(y_pred, dtype=float)
     nonzero = actual != 0
     mape = float(np.mean(np.abs((actual[nonzero] - predicted[nonzero]) / actual[nonzero])) * 100) if nonzero.any() else None
+    mse = float(mean_squared_error(actual, predicted))
     return {
         "mae": round(float(mean_absolute_error(actual, predicted)), 6),
-        "rmse": round(float(np.sqrt(mean_squared_error(actual, predicted))), 6),
+        "mse": round(mse, 6),
+        "rmse": round(float(np.sqrt(mse)), 6),
         "mape": round(mape, 6) if mape is not None else None,
         "r2": round(float(r2_score(actual, predicted)), 6),
     }

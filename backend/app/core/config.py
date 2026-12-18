@@ -16,7 +16,7 @@ REPORTS_DIR = DATA_DIR / "reports"
 DB_PATH = DATA_DIR / "tabular_lab.db"
 STORAGE_DIR = Path(__file__).resolve().parents[2] / "storage"
 KAGGLE_CREDENTIALS_PATH = STORAGE_DIR / "kaggle.json"
-BACKEND_PORT = int(os.getenv("BACKEND_PORT", "8000"))
+BACKEND_PORT = int(os.getenv("PORT") or os.getenv("BACKEND_PORT") or "8000")
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "false").lower() in {"1", "true", "yes"}
 
 # Ensure directories exist
@@ -42,10 +42,10 @@ MAX_ROWS_PREVIEW = 100
 
 # CORS
 FRONTEND_ORIGINS = [
-    origin.strip()
+    origin.strip().rstrip("/")
     for origin in os.getenv(
         "CORS_ORIGINS",
-        "http://localhost:5173,http://127.0.0.1:5173",
+        "http://localhost:5173,http://127.0.0.1:5173,https://tabular-ai-research-lab.vercel.app",
     ).split(",")
     if origin.strip()
 ]

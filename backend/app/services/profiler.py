@@ -33,8 +33,9 @@ def detect_column_type(series: pd.Series) -> str:
         # Try datetime parsing
         try:
             sample = series.dropna().head(50)
-            parse_datetime(sample)
-            return "datetime"
+            parsed = parse_datetime(sample)
+            if len(sample) > 0 and parsed.notna().mean() >= 0.85:
+                return "datetime"
         except Exception:
             pass
         if ratio > 0.9 and n_unique > 50:

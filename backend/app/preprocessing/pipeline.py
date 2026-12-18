@@ -37,6 +37,12 @@ warnings.filterwarnings("ignore")
 COLUMN_TYPES = ("numeric", "categorical", "text", "date", "image_path", "identifier")
 
 
+def _is_identifier_name(name: str) -> bool:
+    import re
+    tokens = [t for t in re.split(r"[^a-z0-9]+", name.lower()) if t]
+    return "id" in tokens or "uuid" in tokens or name.lower().endswith("_id")
+
+
 def detect_column_types(df: pd.DataFrame) -> Dict[str, str]:
     detected = {}
     sample = df.head(min(len(df), 5000))
@@ -50,7 +56,12 @@ def detect_column_types(df: pd.DataFrame) -> Dict[str, str]:
             detected[column] = "categorical"
             continue
         if pd.api.types.is_numeric_dtype(series):
-            detected[column] = "identifier" if "id" in name or series.nunique() / len(series) > 0.95 else "numeric"
+            is_int = pd.api.types.is_integer_dtype(series)
+            unique_ratio = series.nunique() / len(series)
+            if _is_identifier_name(name) or (is_int and len(series) >= 20 and unique_ratio > 0.98):
+                detected[column] = "identifier"
+            else:
+                detected[column] = "numeric"
             continue
 
         values = series.astype(str)
@@ -66,9 +77,14 @@ def detect_column_types(df: pd.DataFrame) -> Dict[str, str]:
 
         avg_length = values.str.len().mean()
         cardinality = values.nunique() / len(values)
-        if avg_length > 30 or (len(values) >= 20 and values.nunique() > max(50, len(values) * 0.2)):
+        has_spaces = values.str.contains(r"\s", regex=True).mean() >= 0.2
+        if _is_identifier_name(name) and cardinality > 0.5:
+            detected[column] = "identifier"
+        elif cardinality > 0.95 and avg_length <= 30 and not has_spaces and len(values) >= 20:
+            detected[column] = "identifier"
+        elif avg_length > 30 or (len(values) >= 20 and values.nunique() > max(50, len(values) * 0.2)):
             detected[column] = "text"
-        elif "id" in name or cardinality > 0.95:
+        elif cardinality > 0.95:
             detected[column] = "identifier"
         else:
             detected[column] = "categorical"
@@ -497,6 +513,19 @@ def build_preprocessing_pipeline(
         raise ValueError("No features available after preprocessing configuration.")
 
     preprocessor = ColumnTransformer(transformers=transformers, remainder="drop", sparse_threshold=0)
+
+    # Normalize feature column dtypes before fitting so SimpleImputer / encoders
+    # never encounter mixed int/str/bool types inside ColumnTransformer
+    X_train = X_train.copy()
+    X_test = X_test.copy()
+    for split_df in (X_train, X_test):
+        for col in numeric_features:
+            if pd.api.types.is_bool_dtype(split_df[col]):
+                split_df[col] = split_df[col].astype(float)
+            else:
+                split_df[col] = pd.to_numeric(split_df[col], errors="coerce").astype(float)
+        for col in categorical_features:
+            split_df[col] = split_df[col].map(lambda v: np.nan if pd.isna(v) else str(v)).astype(object)
 
     # FIT only on training data
     try:
