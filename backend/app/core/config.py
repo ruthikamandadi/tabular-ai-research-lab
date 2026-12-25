@@ -29,6 +29,9 @@ DATABASE_URL_ENV = os.getenv("DATABASE_URL", "").strip()
 # Light mode (default false locally, true on Render or when LIGHT_MODE=true)
 LIGHT_MODE = os.getenv("LIGHT_MODE", "false").lower() in {"1", "true", "yes"} or bool(os.getenv("RENDER"))
 MAX_TRAIN_ROWS = int(os.getenv("MAX_TRAIN_ROWS", "20000"))
+MAX_CONCURRENT_TRAINING_JOBS = max(1, int(os.getenv("MAX_CONCURRENT_TRAINING_JOBS", "1")))
+MAX_KNN_TRAIN_ROWS = max(100, int(os.getenv("MAX_KNN_TRAIN_ROWS", "10000")))
+STALE_JOB_SECONDS = max(60, int(os.getenv("STALE_JOB_SECONDS", "900")))
 
 # Storage and file limits
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "25"))

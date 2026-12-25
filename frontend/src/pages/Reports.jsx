@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { listExperiments } from '../services/api';
+import { listExperiments, retryOnWakeup } from '../services/api';
 import { getReportHtmlUrl, getReportJsonUrl, getCompareUrl } from '../services/api';
 import { FileText, Download, ExternalLink, CheckCircle, AlertCircle } from 'lucide-react';
 import HelpTooltip from '../components/HelpTooltip';
@@ -11,7 +11,12 @@ export default function Reports() {
   const [error, setError] = useState('');
 
   useEffect(() => {
-    listExperiments().then(r => setExperiments(r.data.filter(e => e.status === 'completed'))).catch(e => setError(e.message)).finally(() => setLoading(false));
+    let cancelled = false;
+    retryOnWakeup(() => listExperiments(), { isCancelled: () => cancelled })
+      .then(r => { if (!cancelled) setExperiments(r.data.filter(e => e.status === 'completed')); })
+      .catch(e => { if (!cancelled) setError(e.message); })
+      .finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
   }, []);
 
   const toggleSelect = (id) => setSelected(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]);
@@ -53,6 +58,9 @@ export default function Reports() {
                     <div className="text-xs text-slate-500">
                       {exp.dataset_name} · target: {exp.target_column} · {exp.task_type?.replace(/_/g,' ')}
                     </div>
+                    {exp.sampling_info?.applied && (
+                      <div className="text-[11px] text-amber-700 mt-0.5">{exp.sampling_info.reason}</div>
+                    )}
                     {exp.metrics && (
                       <div className="flex flex-wrap gap-3 mt-1">
                         {Object.entries(exp.metrics).filter(([k]) => !['confusion_matrix','class_names'].includes(k)).slice(0,4).map(([k,v]) => (

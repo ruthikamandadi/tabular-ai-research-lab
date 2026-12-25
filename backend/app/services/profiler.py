@@ -176,11 +176,18 @@ def profile_dataset(df: pd.DataFrame) -> Dict[str, Any]:
     }
 
 
+def _normalized_target_series(series: pd.Series) -> pd.Series:
+    non_null = series.dropna()
+    if non_null.empty or pd.api.types.is_numeric_dtype(non_null) or pd.api.types.is_bool_dtype(non_null):
+        return non_null
+    return non_null.astype(str).str.strip()
+
+
 def suggest_task_type(df: pd.DataFrame, target_col: str) -> Dict[str, Any]:
     """Heuristic task type suggestion based on target column properties."""
-    series = df[target_col].dropna()
-    n_unique = series.nunique()
-    dtype = str(series.dtype)
+    series = _normalized_target_series(df[target_col])
+    n_unique = int(series.nunique())
+    dtype = str(df[target_col].dtype)
 
     if pd.api.types.is_float_dtype(series) and n_unique > 20:
         suggestion = "regression"
@@ -188,7 +195,7 @@ def suggest_task_type(df: pd.DataFrame, target_col: str) -> Dict[str, Any]:
     elif n_unique == 2:
         suggestion = "binary_classification"
         rationale = "Target has exactly 2 unique values → binary classification."
-    elif pd.api.types.is_integer_dtype(series) or pd.api.types.is_object_dtype(series):
+    elif pd.api.types.is_integer_dtype(series) or pd.api.types.is_object_dtype(series) or pd.api.types.is_string_dtype(series):
         if n_unique <= 20:
             suggestion = "multiclass_classification"
             rationale = f"Target has {n_unique} unique values → multiclass classification."
@@ -211,10 +218,17 @@ def suggest_task_type(df: pd.DataFrame, target_col: str) -> Dict[str, Any]:
         if min_count < 5:
             warnings_list.append(f"Some classes have very few samples (min: {min_count}). Stratified split may fail.")
 
+    class_names = (
+        [str(v) for v in series.unique().tolist()]
+        if n_unique <= 50 and not (pd.api.types.is_float_dtype(series) and n_unique > 20)
+        else []
+    )
+
     return {
         "suggestion": suggestion,
         "rationale": rationale,
         "n_unique": n_unique,
+        "class_names": class_names,
         "dtype": dtype,
         "warnings": warnings_list,
     }
@@ -222,13 +236,15 @@ def suggest_task_type(df: pd.DataFrame, target_col: str) -> Dict[str, Any]:
 
 def get_target_distribution(df: pd.DataFrame, target_col: str, task_type: str) -> Dict[str, Any]:
     """Compute target value distribution."""
-    series = df[target_col].dropna()
+    series = _normalized_target_series(df[target_col])
     if task_type in ("binary_classification", "multiclass_classification"):
         freq = series.value_counts().head(30)
+        class_names = sorted(str(v) for v in series.unique().tolist())
         return {
             "type": "categorical",
             "counts": [{"label": str(k), "count": int(v)} for k, v in freq.items()],
             "n_classes": int(series.nunique()),
+            "class_names": class_names,
         }
     else:
         clean = pd.to_numeric(series, errors="coerce").dropna()

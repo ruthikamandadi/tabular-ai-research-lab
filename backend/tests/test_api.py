@@ -2222,3 +2222,686 @@ def test_health_docs_db_check_and_vercel_cors(client, unauthenticated_client, mo
     assert cors_res.headers.get("access-control-allow-origin") == "https://tabular-ai-research-lab.vercel.app"
 
 
+def test_light_mode_capabilities_and_image_transformer_pickle_size(client, monkeypatch):
+    import pickle
+    import app.core.config as config
+    from app.preprocessing.pipeline import ImageEmbeddingTransformer
+
+    monkeypatch.setattr(config, "LIGHT_MODE", True)
+    res = client.get("/api/settings/capabilities?refresh=true")
+    assert res.status_code == 200
+    caps = {c["key"]: c for c in res.json()}
+    assert caps["text_images_timeseries"]["available"] is True
+    assert "light mode" in caps["text_images_timeseries"]["note"].lower()
+    assert caps["deep_models"]["available"] is False
+    assert "512 mb" in caps["deep_models"]["note"].lower()
+
+    # Ensure ImageEmbeddingTransformer never serializes ResNet-18 weights into pickle
+    transformer = ImageEmbeddingTransformer()
+    transformer.model = object()
+    transformer.transformer = object()
+    payload = pickle.dumps(transformer)
+    restored = pickle.loads(payload)
+    assert restored.model is None
+    assert restored.transformer is None
+
+
+def test_time_series_restores_from_db_and_light_mode_skips_torch_import(client, monkeypatch):
+    from pathlib import Path
+    import app.core.config as config
+    import app.models.model_factory as mf
+    from app.core.database import SessionLocal, DatasetRecord, get_user_storage_bytes
+
+    # 1. Upload daily sales sample, remove file from disk, and verify time-series validation succeeds
+    load_res = client.post("/api/datasets/sample/load/daily_sales.csv")
+    assert load_res.status_code == 200, load_res.text
+    ds_id = load_res.json()["id"]
+
+    db = SessionLocal()
+    record = db.query(DatasetRecord).filter(DatasetRecord.id == ds_id).first()
+    owner_id = record.owner_id
+    filepath = Path(record.filepath)
+    expected_bytes = len(record.file_content)
+    assert get_user_storage_bytes(owner_id, db) >= expected_bytes
+    db.close()
+
+    if filepath.exists():
+        filepath.unlink()
+    assert not filepath.exists()
+
+    exp_res = client.post("/api/experiments", json={
+        "dataset_id": ds_id,
+        "target_column": "sales",
+        "task_type": "time_series",
+        "model_id": "linear_regression",
+        "model_config": {},
+        "preprocessing_config": {
+            "time_series_date_column": "date",
+            "time_series_lags": [1, 7],
+            "time_series_rolling_windows": [3],
+            "test_size": 0.2,
+        },
+        "random_seed": 42,
+    })
+    assert exp_res.status_code == 200, exp_res.text
+    exp_id = exp_res.json()["experiment_id"]
+    for _ in range(60):
+        st = client.get(f"/api/experiments/{exp_id}/status")
+        if st.json()["status"] in ("completed", "failed"):
+            break
+        time.sleep(0.25)
+    assert st.json()["status"] == "completed"
+
+    # 2. Verify LIGHT_MODE=True get_available_models avoids importing torch into RAM
+    monkeypatch.setattr(config, "LIGHT_MODE", True)
+    monkeypatch.setattr(mf, "is_torch_available", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not import torch in light mode")))
+    models_res = client.get("/api/experiments/models/available")
+    assert models_res.status_code == 200
+    by_id = {m["id"]: m for m in models_res.json()}
+    assert by_id["pytorch_mlp"]["disabled"] is True
+    assert by_id["pytorch_mlp"]["disabled_reason"] == "Not available in light mode"
+
+
+def test_knn_large_dataset_sampling_decision_tree_and_deduplication(client):
+    import numpy as np
+
+    # 1. Generate a 13,000-row binary classification dataset (10,400 train rows > 10,000 KNN threshold)
+    rng = np.random.RandomState(42)
+    n_rows = 13_000
+    f1 = rng.normal(0, 1, n_rows)
+    f2 = rng.uniform(-2, 2, n_rows)
+    cat = np.where((np.arange(n_rows) % 2) == 0, "A", "B")
+    target = np.where((f1 + 0.5 * f2) > 0, "Yes", "No")
+    rows = [
+        {"f1": round(float(f1[i]), 4), "f2": round(float(f2[i]), 4), "cat": str(cat[i]), "target": str(target[i])}
+        for i in range(n_rows)
+    ]
+    ds = upload_dataset(client, "large_13k_knn.csv", rows)
+
+    def _wait_exp(exp_id):
+        for _ in range(120):
+            st = client.get(f"/api/experiments/{exp_id}/status").json()
+            if st["status"] in ("completed", "failed", "skipped"):
+                return st
+            time.sleep(0.25)
+        raise AssertionError(f"Experiment {exp_id} timed out")
+
+    # 2. Launch KNN + Decision Tree concurrently; duplicate KNN launch should deduplicate
+    knn_payload = {
+        "dataset_id": ds["id"],
+        "target_column": "target",
+        "task_type": "binary_classification",
+        "model_id": "knn",
+        "model_config": {"n_neighbors": 5, "weights": "distance"},
+        "preprocessing_config": {"test_size": 0.2},
+        "random_seed": 42,
+    }
+    knn_r1 = client.post("/api/experiments", json=knn_payload)
+    assert knn_r1.status_code == 200, knn_r1.text
+    knn_exp_id = knn_r1.json()["experiment_id"]
+
+    knn_dup = client.post("/api/experiments", json=knn_payload)
+    assert knn_dup.status_code == 200
+    if knn_dup.json().get("deduplicated"):
+        assert knn_dup.json()["experiment_id"] == knn_exp_id
+
+    dt_r = client.post("/api/experiments", json={
+        "dataset_id": ds["id"],
+        "target_column": "target",
+        "task_type": "binary_classification",
+        "model_id": "decision_tree",
+        "model_config": {"max_depth": 5},
+        "preprocessing_config": {"test_size": 0.2},
+        "random_seed": 42,
+    })
+    assert dt_r.status_code == 200, dt_r.text
+    dt_exp_id = dt_r.json()["experiment_id"]
+
+    knn_status = _wait_exp(knn_exp_id)
+    dt_status = _wait_exp(dt_exp_id)
+
+    # KNN succeeded via stratified sampling at 10,000 rows without failing
+    assert knn_status["status"] == "completed", knn_status
+    assert knn_status["model_id"] == "knn"
+    assert knn_status["sampling_info"]["applied"] is True
+    assert knn_status["sampling_info"]["strategy"] == "stratified"
+    assert knn_status["sampling_info"]["original_train_rows"] == 10_400
+    assert knn_status["sampling_info"]["samples_used"] == 10_000
+    assert knn_status["metrics"]["accuracy"] > 0.7
+
+    # Decision Tree trained on the FULL 10,400 training rows (not reduced because of KNN)
+    assert dt_status["status"] == "completed", dt_status
+    assert dt_status["sampling_info"]["applied"] is False
+    dt_exp = client.get(f"/api/experiments/{dt_exp_id}").json()
+    knn_exp = client.get(f"/api/experiments/{knn_exp_id}").json()
+    assert dt_exp["n_train_rows"] == 10_400
+    assert knn_exp["n_train_rows"] == 10_000
+    assert dt_exp["n_test_rows"] == 2_600
+    assert knn_exp["n_test_rows"] == 2_600
+
+    # Reports and predictions work for both sampled KNN and Decision Tree
+    html_res = client.get(f"/api/reports/{knn_exp_id}/html")
+    assert html_res.status_code == 200
+    assert "KNN used reproducible stratified sampling" in html_res.text
+
+    json_res = client.get(f"/api/reports/{knn_exp_id}/json")
+    assert json_res.status_code == 200
+    assert json_res.json()["sampling_info"]["samples_used"] == 10_000
+
+    pred_res = client.post(
+        f"/api/models/{knn_exp_id}/predict-single",
+        json={"features": {"f1": 1.2, "f2": 0.5, "cat": "A"}},
+    )
+    assert pred_res.status_code == 200, pred_res.text
+    assert pred_res.json()["prediction"] in ("Yes", "No")
+
+    # 3. Verify configurable KNN regression sampling works reproducibly
+    reg_rows = [
+        {"x": round(float(i * 0.1), 2), "cat": "X" if i % 2 == 0 else "Y", "y": round(float(i * 2.0), 2)}
+        for i in range(250)
+    ]
+    reg_ds = upload_dataset(client, "knn_reg_sample.csv", reg_rows)
+    reg_res = client.post("/api/experiments", json={
+        "dataset_id": reg_ds["id"],
+        "target_column": "y",
+        "task_type": "regression",
+        "model_id": "knn",
+        "model_config": {"n_neighbors": 3, "max_train_rows": 120},
+        "preprocessing_config": {"test_size": 0.2},
+        "random_seed": 42,
+    })
+    assert reg_res.status_code == 200, reg_res.text
+    reg_status = _wait_exp(reg_res.json()["experiment_id"])
+    assert reg_status["status"] == "completed"
+    assert reg_status["sampling_info"]["applied"] is True
+    assert reg_status["sampling_info"]["strategy"] == "random"
+    assert reg_status["sampling_info"]["samples_used"] == 120
+
+
+def test_adult_census_income_classification_and_regression_compatibility_e2e(client):
+    # 1. Adult Census Income schema (dot-containing column names + '?' categories + income target)
+    adult_rows = []
+    workclasses = ["Private", "Self-emp-not-inc", "Local-gov", "?"]
+    educations = ["Bachelors", "HS-grad", "Masters", "Some-college"]
+    maritals = ["Married-civ-spouse", "Never-married", "Divorced"]
+    occupations = ["Exec-managerial", "Craft-repair", "Prof-specialty", "?"]
+    relationships = ["Husband", "Not-in-family", "Own-child", "Wife"]
+    sexes = ["Male", "Female"]
+    countries = ["United-States", "India", "Canada", "?"]
+
+    for i in range(120):
+        high_earner = (i % 3 == 0) or (i % 5 == 0 and (10 + (i % 6)) >= 13)
+        adult_rows.append({
+            "age": 22 + (i % 45),
+            "workclass": workclasses[i % len(workclasses)],
+            "fnlwgt": 100000 + (i * 1733),
+            "education": educations[i % len(educations)],
+            "education.num": 9 + (i % 7),
+            "marital.status": maritals[i % len(maritals)],
+            "occupation": occupations[i % len(occupations)],
+            "relationship": relationships[i % len(relationships)],
+            "race": "White" if i % 4 else "Asian-Pac-Islander",
+            "sex": sexes[i % 2],
+            "capital.gain": 5000 if (high_earner and i % 4 == 0) else 0,
+            "capital.loss": 0,
+            "hours.per.week": 45 if high_earner else 38,
+            "native.country": countries[i % len(countries)],
+            "income": ">50K" if high_earner else "<=50K",
+        })
+
+    ds = upload_dataset(client, "adult_census_income.csv", adult_rows)
+
+    # Profile exposes all 15 columns
+    profile = client.get(f"/api/datasets/{ds['id']}/profile").json()
+    col_names = [c["name"] for c in profile["columns"]]
+    assert "income" in col_names
+    assert len(col_names) == 15
+
+    # Suggest task for 'income' -> binary_classification + confirm target distribution
+    suggest = client.post(f"/api/datasets/{ds['id']}/suggest-task", json={"target_column": "income"}).json()
+    assert suggest["suggestion"] == "binary_classification"
+    dist_res = client.get(f"/api/datasets/{ds['id']}/target-distribution?target_column=income&task_type=binary_classification")
+    assert dist_res.status_code == 200
+    assert dist_res.json()["type"] == "categorical"
+
+    # Model compatibility check: classification rejects linear_regression; allows tree/logistic/RF/GBM/KNN/XGBoost/MLP
+    models = client.get("/api/experiments/models/available").json()
+    cls_ids = {m["id"] for m in models if "binary_classification" in m["tasks"]}
+    assert "linear_regression" not in cls_ids
+    assert {"logistic_regression", "decision_tree", "random_forest", "knn", "gradient_boosting"} <= cls_ids
+
+    bad_cls = client.post("/api/experiments", json={
+        "dataset_id": ds["id"],
+        "target_column": "income",
+        "task_type": "binary_classification",
+        "model_id": "linear_regression",
+        "model_config": {},
+        "preprocessing_config": {"test_size": 0.2},
+        "random_seed": 42,
+    })
+    assert bad_cls.status_code == 400
+
+    # Train classification experiment on 'income'
+    exp_res = client.post("/api/experiments", json={
+        "dataset_id": ds["id"],
+        "target_column": "income",
+        "task_type": "binary_classification",
+        "model_id": "decision_tree",
+        "model_config": {"max_depth": 4},
+        "preprocessing_config": {"test_size": 0.2},
+        "random_seed": 42,
+    })
+    assert exp_res.status_code == 200, exp_res.text
+    exp_id = exp_res.json()["experiment_id"]
+    for _ in range(60):
+        st = client.get(f"/api/experiments/{exp_id}/status").json()
+        if st["status"] in ("completed", "failed"):
+            break
+        time.sleep(0.15)
+    assert st["status"] == "completed", st
+    assert "accuracy" in st["metrics"]
+
+    # Predict single + download reports for Adult Census Income experiment
+    pred = client.post(
+        f"/api/models/{exp_id}/predict-single",
+        json={"features": {"age": 42, "education.num": 13, "hours.per.week": 45, "sex": "Male"}},
+    )
+    assert pred.status_code == 200, pred.text
+    assert pred.json()["prediction"] in ("<=50K", ">50K")
+    assert client.get(f"/api/reports/{exp_id}/html").status_code == 200
+    assert client.get(f"/api/reports/{exp_id}/json").status_code == 200
+
+    # 2. Regression dataset: rejects logistic_regression; trains linear_regression & random_forest
+    reg_sample = client.post("/api/datasets/sample/load/house_prices.csv").json()
+    reg_suggest = client.post(f"/api/datasets/{reg_sample['id']}/suggest-task", json={"target_column": "price_usd"}).json()
+    assert reg_suggest["suggestion"] == "regression"
+    assert client.get(f"/api/datasets/{reg_sample['id']}/target-distribution?target_column=price_usd&task_type=regression").status_code == 200
+
+    bad_reg = client.post("/api/experiments", json={
+        "dataset_id": reg_sample["id"],
+        "target_column": "price_usd",
+        "task_type": "regression",
+        "model_id": "logistic_regression",
+        "model_config": {},
+        "preprocessing_config": {"test_size": 0.2},
+        "random_seed": 42,
+    })
+    assert bad_reg.status_code == 400
+
+    good_reg = client.post("/api/experiments", json={
+        "dataset_id": reg_sample["id"],
+        "target_column": "price_usd",
+        "task_type": "regression",
+        "model_id": "linear_regression",
+        "model_config": {"fit_intercept": True},
+        "preprocessing_config": {"test_size": 0.2},
+        "random_seed": 42,
+    })
+    assert good_reg.status_code == 200, good_reg.text
+    reg_exp_id = good_reg.json()["experiment_id"]
+    for _ in range(60):
+        st2 = client.get(f"/api/experiments/{reg_exp_id}/status").json()
+        if st2["status"] in ("completed", "failed"):
+            break
+        time.sleep(0.15)
+    assert st2["status"] == "completed", st2
+    assert {"mae", "mse", "rmse", "r2"} <= set(st2["metrics"].keys())
+
+
+def test_queue_position_cancellation_stale_recovery_and_binary_guard(client):
+    from datetime import UTC, datetime, timedelta
+    from app.core.database import SessionLocal, ExperimentRecord
+    from app.experiments.runner import (
+        _jobs,
+        _jobs_lock,
+        _queue_order,
+        check_and_mark_stale_job,
+    )
+
+    rows = classification_rows(80)
+    ds = upload_dataset(client, "queue_test.csv", rows)
+
+    # 1. Binary classification rejects >2-class target clearly before queueing (HTTP 400)
+    mc_rows = [{"x": i, "y": ["A", "B", "C"][i % 3]} for i in range(60)]
+    mc_ds = upload_dataset(client, "mc_guard.csv", mc_rows)
+    bad_bin = client.post("/api/experiments", json={
+        "dataset_id": mc_ds["id"],
+        "target_column": "y",
+        "task_type": "binary_classification",
+        "model_id": "logistic_regression",
+        "model_config": {},
+        "preprocessing_config": {"test_size": 0.2},
+        "random_seed": 42,
+    })
+    assert bad_bin.status_code == 400
+    assert "exactly 2 target classes" in bad_bin.json()["detail"]
+
+    # 2. Orphaned pending DB row created before process boot becomes failed: server restarted on status poll
+    from app.core.database import DatasetRecord
+    db = SessionLocal()
+    user_id = db.query(DatasetRecord).filter(DatasetRecord.id == ds["id"]).first().owner_id
+    orphan_id = "orphan-preboot-job-001"
+    db.add(ExperimentRecord(
+        id=orphan_id,
+        owner_id=user_id,
+        dataset_id=ds["id"],
+        dataset_name="queue_test",
+        target_column="target",
+        task_type="binary_classification",
+        model_name="Logistic Regression",
+        model_config={},
+        preprocessing_config={},
+        status="pending",
+        created_at=datetime.now(UTC) - timedelta(hours=1),
+    ))
+    db.commit()
+    db.close()
+
+    orphan_st = client.get(f"/api/experiments/{orphan_id}/status")
+    assert orphan_st.status_code == 200
+    assert orphan_st.json()["status"] == "failed: server restarted"
+
+    # 3. Stale managed job with dead heartbeat fails cleanly via check_and_mark_stale_job
+    with _jobs_lock:
+        _jobs["stale-test-job"] = {
+            "experiment_id": "stale-test-job",
+            "status": "running",
+            "progress": 30,
+            "started_at": time.time() - 5000,
+            "last_heartbeat_at": time.time() - 5000,
+            "_managed": True,
+        }
+    stale_res = check_and_mark_stale_job("stale-test-job")
+    assert stale_res is not None
+    assert stale_res["status"] == "failed"
+    with _jobs_lock:
+        _jobs.pop("stale-test-job", None)
+
+    # 4. Cancellation removes queued job cleanly and lets Logistic Regression complete fast
+    blocker = client.post("/api/experiments", json={
+        "dataset_id": ds["id"],
+        "target_column": "target",
+        "task_type": "binary_classification",
+        "model_id": "pytorch_mlp",
+        "model_config": {"epochs": 20, "batch_size": 16},
+        "preprocessing_config": {"test_size": 0.2},
+        "random_seed": 42,
+    })
+    assert blocker.status_code == 200
+    blocker_id = blocker.json()["experiment_id"]
+
+    fast_lr = client.post("/api/experiments", json={
+        "dataset_id": ds["id"],
+        "target_column": "target",
+        "task_type": "binary_classification",
+        "model_id": "logistic_regression",
+        "model_config": {"max_iter": 100},
+        "preprocessing_config": {"test_size": 0.2},
+        "random_seed": 42,
+    })
+    assert fast_lr.status_code == 200
+    fast_lr_id = fast_lr.json()["experiment_id"]
+
+    # Cancel the neural job so Logistic Regression executes cleanly
+    cancel_res = client.post(f"/api/experiments/{blocker_id}/cancel")
+    assert cancel_res.status_code == 200
+    assert cancel_res.json()["status"] in ("cancelled", "cancelling", "completed")
+
+    for _ in range(60):
+        lr_st = client.get(f"/api/experiments/{fast_lr_id}/status").json()
+        if lr_st["status"] in ("completed", "failed", "cancelled"):
+            break
+        time.sleep(0.15)
+    assert lr_st["status"] == "completed", lr_st
+    assert "started_at" in lr_st
+
+
+def test_adult_census_income_binary_workclass_multiclass_and_knn(client):
+    # Realistic Adult Census Income schema with 9 workclasses and 2 income labels (with whitespace)
+    workclasses = [
+        "Private", "Self-emp-not-inc", "Local-gov", "?",
+        "State-gov", "Self-emp-inc", "Federal-gov", "Without-pay", "Never-worked",
+    ]
+    adult_rows = []
+    for i in range(180):
+        high_earner = i % 3 == 0
+        adult_rows.append({
+            "age": 20 + (i % 50),
+            "workclass": workclasses[i % len(workclasses)],
+            "fnlwgt": 90000 + i * 1111,
+            "education": ["Bachelors", "HS-grad", "Masters", "Some-college"][i % 4],
+            "education.num": 9 + (i % 7),
+            "marital.status": ["Married-civ-spouse", "Never-married", "Divorced"][i % 3],
+            "occupation": ["Exec-managerial", "Craft-repair", "Prof-specialty", "?"][i % 4],
+            "relationship": ["Husband", "Not-in-family", "Own-child", "Wife"][i % 4],
+            "race": "White" if i % 4 else "Asian-Pac-Islander",
+            "sex": "Male" if i % 2 == 0 else "Female",
+            "capital.gain": 5000 if (high_earner and i % 4 == 0) else 0,
+            "capital.loss": 0,
+            "hours.per.week": 45 if high_earner else 38,
+            "native.country": ["United-States", "India", "Canada", "?"][i % 4],
+            "income": " >50K " if high_earner else " <=50K ",
+        })
+
+    ds = upload_dataset(client, "adult_9_workclass.csv", adult_rows)
+
+    # 1. Selecting 'workclass' as Binary Classification is rejected both at target-distribution and experiment creation
+    td_bad = client.get(
+        f"/api/datasets/{ds['id']}/target-distribution?target_column=workclass&task_type=binary_classification"
+    )
+    assert td_bad.status_code == 400
+    assert "9 unique classes" in td_bad.json()["detail"]
+
+    exp_bad = client.post("/api/experiments", json={
+        "dataset_id": ds["id"],
+        "target_column": "workclass",
+        "task_type": "binary_classification",
+        "model_id": "logistic_regression",
+        "model_config": {},
+        "preprocessing_config": {"test_size": 0.2},
+        "random_seed": 42,
+    })
+    assert exp_bad.status_code == 400
+    assert "9 unique classes" in exp_bad.json()["detail"]
+
+    # 2. Using 'income' with Binary Classification succeeds for both Logistic Regression and KNN
+    suggest_inc = client.post(f"/api/datasets/{ds['id']}/suggest-task", json={"target_column": "income"}).json()
+    assert suggest_inc["suggestion"] == "binary_classification"
+    assert suggest_inc["n_unique"] == 2
+    assert sorted(suggest_inc["class_names"]) == ["<=50K", ">50K"]
+
+    for model_id in ("logistic_regression", "knn"):
+        res = client.post("/api/experiments", json={
+            "dataset_id": ds["id"],
+            "target_column": "income",
+            "task_type": "binary_classification",
+            "model_id": model_id,
+            "model_config": {},
+            "preprocessing_config": {"test_size": 0.2},
+            "random_seed": 42,
+        })
+        assert res.status_code == 200, res.text
+        eid = res.json()["experiment_id"]
+        for _ in range(60):
+            st = client.get(f"/api/experiments/{eid}/status").json()
+            if st["status"] in ("completed", "failed"):
+                break
+            time.sleep(0.15)
+        assert st["status"] == "completed", st
+        assert st["metrics"]["class_names"] == ["<=50K", ">50K"]
+        pred = client.post(
+            f"/api/models/{eid}/predict-single",
+            json={"features": {"age": 40, "workclass": "Private", "hours.per.week": 45}},
+        )
+        assert pred.status_code == 200, pred.text
+        assert pred.json()["prediction"] in ("<=50K", ">50K")
+
+    # 3. Multiclass classification using 'workclass' succeeds cleanly
+    mc_res = client.post("/api/experiments", json={
+        "dataset_id": ds["id"],
+        "target_column": "workclass",
+        "task_type": "multiclass_classification",
+        "model_id": "logistic_regression",
+        "model_config": {},
+        "preprocessing_config": {"test_size": 0.2},
+        "random_seed": 42,
+    })
+    assert mc_res.status_code == 200, mc_res.text
+    mc_id = mc_res.json()["experiment_id"]
+    for _ in range(60):
+        st_mc = client.get(f"/api/experiments/{mc_id}/status").json()
+        if st_mc["status"] in ("completed", "failed"):
+            break
+        time.sleep(0.15)
+    assert st_mc["status"] == "completed", st_mc
+    assert len(st_mc["metrics"]["class_names"]) == 9
+
+
+def test_explainability_knn_shap_caching_and_errors(client):
+    """
+    Verify fast permutation importance (KNN/MLP without KernelSHAP),
+    SHAP for linear/tree models, explanation caching/refresh, and error handling.
+    """
+    from app.explainability.importance import select_representative_indices
+    from pathlib import Path
+    import uuid
+    import numpy as np
+
+    # Verify stratified representative sampling preserves class ratio
+    y_imb = np.array(["neg"] * 800 + ["pos"] * 200)
+    idx = select_representative_indices(len(y_imb), y_imb, "binary_classification", max_samples=100, random_state=42)
+    assert len(idx) == 100
+    pos_ratio = np.mean(y_imb[idx] == "pos")
+    assert abs(pos_ratio - 0.2) <= 0.02
+
+    workclasses = ["Private", "Self-emp", "Gov"]
+    rows = [
+        {
+            "age": 22 + (i % 40),
+            "workclass": workclasses[i % 3],
+            "hours_per_week": 25 + (i % 30),
+            "capital_gain": (i % 5) * 500,
+            "income": ">50K" if (22 + (i % 40) > 42 or i % 4 == 0) else "<=50K",
+        }
+        for i in range(60)
+    ]
+    ds = upload_dataset(client, "explain_adult.csv", rows)
+
+    exp_ids = {}
+    for model_id in ("knn", "logistic_regression", "random_forest", "pytorch_mlp"):
+        res = client.post(
+            "/api/experiments",
+            json={
+                "dataset_id": ds["id"],
+                "target_column": "income",
+                "task_type": "binary_classification",
+                "model_id": model_id,
+                "model_config": {"epochs": 3} if model_id == "pytorch_mlp" else {},
+                "preprocessing_config": {"test_size": 0.2},
+                "random_seed": 42,
+            },
+        )
+        assert res.status_code == 200, res.text
+        eid = res.json()["experiment_id"]
+        for _ in range(90):
+            st = client.get(f"/api/experiments/{eid}/status").json()
+            if st["status"] in ("completed", "failed"):
+                break
+            time.sleep(0.15)
+        assert st["status"] == "completed", st
+        exp_ids[model_id] = eid
+
+    # 1. KNN uses efficient permutation importance directly (never KernelSHAP)
+    knn_id = exp_ids["knn"]
+    knn_first = client.get(f"/api/experiments/{knn_id}/explanations")
+    assert knn_first.status_code == 200, knn_first.text
+    k_data = knn_first.json()
+    assert k_data["method"] == "permutation"
+    assert k_data["fallback_used"] is True
+    assert k_data["n_repeats"] == 3
+    assert k_data["samples_used"] == 60
+    assert k_data["cached"] is False
+    assert len(k_data["importances"]) > 0
+    assert "caus" in k_data["interpretation"].lower()
+
+    # 2. Second request uses cached explanation result
+    knn_cached = client.get(f"/api/experiments/{knn_id}/explanations")
+    assert knn_cached.status_code == 200, knn_cached.text
+    assert knn_cached.json()["cached"] is True
+    assert knn_cached.json()["importances"] == k_data["importances"]
+
+    # 3. ?refresh=true recomputes with requested n_repeats
+    knn_refreshed = client.get(f"/api/experiments/{knn_id}/explanations?refresh=true&n_repeats=2")
+    assert knn_refreshed.status_code == 200, knn_refreshed.text
+    assert knn_refreshed.json()["cached"] is False
+    assert knn_refreshed.json()["n_repeats"] == 2
+
+    # 4. Logistic Regression -> SHAP LinearExplainer
+    lr_res = client.get(f"/api/experiments/{exp_ids['logistic_regression']}/explanations")
+    assert lr_res.status_code == 200, lr_res.text
+    assert lr_res.json()["method"] == "SHAP"
+    assert lr_res.json()["n_repeats"] is None
+    assert len(lr_res.json()["importances"]) > 0
+
+    # 5. Random Forest -> SHAP TreeExplainer or built-in
+    rf_res = client.get(f"/api/experiments/{exp_ids['random_forest']}/explanations")
+    assert rf_res.status_code == 200, rf_res.text
+    assert rf_res.json()["method"] in ("SHAP", "model_built_in")
+    assert len(rf_res.json()["importances"]) > 0
+
+    # 6. PyTorch MLP -> permutation importance
+    mlp_res = client.get(f"/api/experiments/{exp_ids['pytorch_mlp']}/explanations")
+    assert mlp_res.status_code == 200, mlp_res.text
+    assert mlp_res.json()["method"] == "permutation"
+    assert mlp_res.json()["n_repeats"] == 3
+    assert len(mlp_res.json()["importances"]) > 0
+
+    # 7. Missing experiment -> 404
+    missing_res = client.get("/api/experiments/nonexistent-exp-id/explanations")
+    assert missing_res.status_code == 404
+
+    # 8. Non-completed (failed) experiment -> 400
+    from app.core.database import SessionLocal, ExperimentRecord
+    db = SessionLocal()
+    try:
+        failed_id = f"failed-{uuid.uuid4()}"
+        db.add(ExperimentRecord(
+            id=failed_id,
+            owner_id=db.query(ExperimentRecord).filter(ExperimentRecord.id == knn_id).first().owner_id,
+            dataset_id=ds["id"],
+            model_name="K-Nearest Neighbors",
+            task_type="binary_classification",
+            target_column="income",
+            status="failed",
+            error_message="Synthetic failure",
+        ))
+        db.commit()
+    finally:
+        db.close()
+
+    failed_res = client.get(f"/api/experiments/{failed_id}/explanations")
+    assert failed_res.status_code == 400
+    assert "failed" in failed_res.json()["detail"].lower()
+
+    # 9. Corrupted/missing model artifact -> clean 400 error (not 500 hang)
+    db = SessionLocal()
+    try:
+        rec = db.query(ExperimentRecord).filter(ExperimentRecord.id == knn_id).first()
+        artifact_dir = Path(rec.artifact_path)
+        (artifact_dir / "model.pkl").unlink(missing_ok=True)
+        rec.artifact_data = None
+        db.commit()
+    finally:
+        db.close()
+
+    corrupted_res = client.get(f"/api/experiments/{knn_id}/explanations")
+    assert corrupted_res.status_code == 400
+    assert "missing" in corrupted_res.json()["detail"].lower()
+
+
+
+
+
+
+
+

@@ -51,6 +51,39 @@ function normalizeErrorMessage(err, responseData) {
   return message || 'An unexpected error occurred.';
 }
 
+export function isBackendStartingError(err) {
+  if (!err) return false;
+  if (err.code === 'ERR_NETWORK' || err.code === 'ECONNABORTED') return true;
+  const status = err.response?.status;
+  if (status === 502 || status === 503 || status === 504) return true;
+  const msg = (err.message || '').toLowerCase();
+  return !err.response && (msg.includes('network') || msg.includes('starting') || msg.includes('timeout'));
+}
+
+export async function retryOnWakeup(
+  requestFn,
+  { onRetry, isCancelled, maxWaitMs = 90000, intervalMs = 3500 } = {}
+) {
+  const startedAt = Date.now();
+  while (true) {
+    try {
+      return await requestFn();
+    } catch (err) {
+      if (isCancelled?.()) {
+        throw err;
+      }
+      if (!isBackendStartingError(err) || Date.now() - startedAt >= maxWaitMs) {
+        throw err;
+      }
+      onRetry?.(err);
+      await new Promise((resolve) => setTimeout(resolve, intervalMs));
+      if (isCancelled?.()) {
+        throw err;
+      }
+    }
+  }
+}
+
 const api = axios.create({
   baseURL: API_BASE,
   withCredentials: true,
@@ -167,8 +200,19 @@ export const createExperiment = (payload) => api.post('/experiments', payload);
 export const listExperiments = () => api.get('/experiments');
 export const getExperiment = (id) => api.get(`/experiments/${id}`);
 export const getExperimentStatus = (id) => api.get(`/experiments/${id}/status`);
+export const cancelExperiment = (id) => api.post(`/experiments/${id}/cancel`);
 export const getExperimentResults = (id) => api.get(`/experiments/${id}/results`);
-export const getExplanations = (id) => api.get(`/experiments/${id}/explanations`);
+export const getExplanations = (id, { refresh = false, nRepeats, maxSamples, signal } = {}) => {
+  const params = {};
+  if (refresh) params.refresh = true;
+  if (nRepeats != null) params.n_repeats = nRepeats;
+  if (maxSamples != null) params.max_samples = maxSamples;
+  return api.get(`/experiments/${id}/explanations`, {
+    params,
+    signal,
+    timeout: 90000,
+  });
+};
 export const deleteExperiment = (id) => api.delete(`/experiments/${id}`);
 
 // ---- Predictions ----

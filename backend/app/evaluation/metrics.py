@@ -22,14 +22,21 @@ def compute_classification_metrics(
     metrics: Dict[str, Any] = {}
 
     if task_type == "binary_classification":
+        unique_classes = np.unique(y_true)
+        avg = "binary" if len(unique_classes) <= 2 and (not class_names or len(class_names) <= 2) else "weighted"
         metrics["accuracy"] = round(float(accuracy_score(y_true, y_pred)), 4)
-        metrics["precision"] = round(float(precision_score(y_true, y_pred, zero_division=0)), 4)
-        metrics["recall"] = round(float(recall_score(y_true, y_pred, zero_division=0)), 4)
-        metrics["f1"] = round(float(f1_score(y_true, y_pred, zero_division=0)), 4)
+        metrics["precision"] = round(float(precision_score(y_true, y_pred, average=avg, zero_division=0)), 4)
+        metrics["recall"] = round(float(recall_score(y_true, y_pred, average=avg, zero_division=0)), 4)
+        metrics["f1"] = round(float(f1_score(y_true, y_pred, average=avg, zero_division=0)), 4)
 
         if y_proba is not None:
             try:
-                metrics["roc_auc"] = round(float(roc_auc_score(y_true, y_proba[:, 1])), 4)
+                if y_proba.shape[1] == 2:
+                    metrics["roc_auc"] = round(float(roc_auc_score(y_true, y_proba[:, 1])), 4)
+                elif len(unique_classes) == y_proba.shape[1]:
+                    metrics["roc_auc"] = round(float(roc_auc_score(y_true, y_proba, multi_class="ovr", average="macro")), 4)
+                else:
+                    metrics["roc_auc"] = None
             except Exception:
                 metrics["roc_auc"] = None
             try:

@@ -1,10 +1,10 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useDropzone } from 'react-dropzone';
 import { Upload, Database, Trash2, CheckCircle, AlertCircle, FileText, Clock, RefreshCw, Search, Sparkles, Download, Edit2 } from 'lucide-react';
 import {
   uploadDataset, listDatasets, deleteDataset, loadSampleDataset, listSampleDatasets,
   searchKaggleDatasets, importKaggleDataset, getSynthesisMethods, synthesizeDataset,
-  getSynthesisStatus, renameDataset, getDatasetDownloadUrl,
+  getSynthesisStatus, renameDataset, getDatasetDownloadUrl, retryOnWakeup,
 } from '../services/api';
 import { useApp } from '../contexts/AppContext';
 import { useNavigate } from 'react-router-dom';
@@ -24,13 +24,14 @@ function formatDate(iso) {
 
 export default function Datasets() {
   const navigate = useNavigate();
-  const { setSelectedDataset, setTargetColumn, setTaskType, setPreprocessingConfig } = useApp();
+  const { setSelectedDataset, setTargetColumn, setTaskType, setTargetConfirmed, setPreprocessingConfig } = useApp();
   const [datasets, setDatasets] = useState([]);
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [uploadSuccess, setUploadSuccess] = useState('');
   const [uploadError, setUploadError] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [wakingBackend, setWakingBackend] = useState(false);
   const [datasetError, setDatasetError] = useState('');
   const [samples, setSamples] = useState([]);
   const [loadingSample, setLoadingSample] = useState(null);
@@ -52,13 +53,66 @@ export default function Datasets() {
   const [synthesisError, setSynthesisError] = useState('');
   const [registrySearch, setRegistrySearch] = useState('');
   const [currentPage, setCurrentPage] = useState(1);
+  const mountedRef = useRef(true);
   const PAGE_SIZE = 10;
 
-  const refresh = useCallback(() => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const loadAuxData = useCallback(async () => {
+    const isCancelled = () => !mountedRef.current;
+    await Promise.all([
+      retryOnWakeup(() => listSampleDatasets(), { isCancelled })
+        .then(r => {
+          if (!mountedRef.current) return;
+          setSamples(r.data);
+          setUploadError(prev => (prev && prev.startsWith('Could not load sample datasets:') ? null : prev));
+        })
+        .catch(error => {
+          if (mountedRef.current) setUploadError(`Could not load sample datasets: ${error.message}`);
+        }),
+      retryOnWakeup(() => getSynthesisMethods(), { isCancelled })
+        .then(r => {
+          if (!mountedRef.current) return;
+          setSynthesisMethods(r.data.methods);
+          setMaxSyntheticRows(r.data.max_rows);
+          setSynthesisError(prev => (prev && prev.startsWith('Could not load synthesis methods:') ? '' : prev));
+        })
+        .catch(error => {
+          if (mountedRef.current) setSynthesisError(`Could not load synthesis methods: ${error.message}`);
+        }),
+    ]);
+  }, []);
+
+  const refresh = useCallback(async (includeAux = false) => {
     setLoading(true);
     setDatasetError('');
-    listDatasets().then(r => setDatasets(r.data)).catch(error => setDatasetError(error.message)).finally(() => setLoading(false));
-  }, []);
+    setWakingBackend(false);
+    try {
+      const r = await retryOnWakeup(() => listDatasets(), {
+        isCancelled: () => !mountedRef.current,
+        onRetry: () => {
+          if (mountedRef.current) setWakingBackend(true);
+        },
+      });
+      if (!mountedRef.current) return;
+      setDatasets(r.data);
+      setWakingBackend(false);
+      if (includeAux) {
+        await loadAuxData();
+      }
+    } catch (error) {
+      if (!mountedRef.current) return;
+      setWakingBackend(false);
+      setDatasetError(error.message);
+    } finally {
+      if (mountedRef.current) setLoading(false);
+    }
+  }, [loadAuxData]);
 
   const handleRename = async (ds) => {
     const newName = window.prompt('Enter new dataset name:', ds.name);
@@ -84,12 +138,7 @@ export default function Datasets() {
   }, [filteredDatasets, currentPage]);
 
   useEffect(() => {
-    refresh();
-    listSampleDatasets().then(r => setSamples(r.data)).catch(error => setUploadError(`Could not load sample datasets: ${error.message}`));
-    getSynthesisMethods().then(r => {
-      setSynthesisMethods(r.data.methods);
-      setMaxSyntheticRows(r.data.max_rows);
-    }).catch(error => setSynthesisError(`Could not load synthesis methods: ${error.message}`));
+    refresh(true);
   }, [refresh]);
 
   useEffect(() => {
@@ -184,6 +233,7 @@ export default function Datasets() {
       setSelectedDataset(ds);
       setTargetColumn('sales');
       setTaskType('time_series');
+      setTargetConfirmed(true);
       setPreprocessingConfig(prev => ({
         ...prev,
         time_series_date_column: 'date',
@@ -273,10 +323,16 @@ export default function Datasets() {
           <div className="flex items-center gap-2"><h1 className="page-title">Datasets</h1><HelpTooltip text="Upload, browse, import, and synthesize datasets for analysis." /></div>
           <p className="page-sub">Upload, import, or generate tabular datasets to begin analysis.</p>
         </div>
-        <button onClick={refresh} className="btn-secondary">
-          <RefreshCw size={14} /> Refresh
+        <button onClick={() => refresh(true)} className="btn-secondary">
+          <RefreshCw size={14} className={loading ? 'animate-spin' : ''} /> Refresh
         </button>
       </div>
+      {wakingBackend && (
+        <div className="info-box mb-4 flex items-center gap-2">
+          <RefreshCw size={14} className="animate-spin shrink-0" />
+          <span>Server is waking up (first request can take up to a minute). Loading datasets automatically…</span>
+        </div>
+      )}
       {datasetError && (
         <div className="error-box mb-4 flex items-center justify-between">
           <div className="flex items-center gap-2">

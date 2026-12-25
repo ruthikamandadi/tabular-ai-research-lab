@@ -133,6 +133,8 @@ class ExperimentRecord(Base):
     best_cv_score = Column(Float)
     tuning_trials = Column(JSON)
     forecast_data = Column(JSON)
+    sampling_info = Column(JSON)
+    explanation_data = Column(JSON)
 
 
 class UserRecord(Base):
@@ -228,6 +230,8 @@ def init_db() -> bool:
                     ("best_cv_score", "FLOAT"),
                     ("tuning_trials", "JSON"),
                     ("forecast_data", "JSON"),
+                    ("sampling_info", "JSON"),
+                    ("explanation_data", "JSON"),
                 ):
                     if name not in existing_exp_cols:
                         conn.execute(text(f"ALTER TABLE experiments ADD COLUMN {name} {sql_type}"))
@@ -253,17 +257,31 @@ def check_db_health() -> tuple[bool, Optional[str]]:
 def get_user_storage_bytes(owner_id: str, db: Session) -> int:
     if not owner_id:
         return 0
-    datasets = db.query(DatasetRecord).filter(DatasetRecord.owner_id == owner_id).all()
-    dataset_bytes = sum(
-        (len(d.file_content) if d.file_content is not None else (d.size_bytes or 0))
-        for d in datasets
+    from sqlalchemy import func
+
+    dataset_bytes = (
+        db.query(
+            func.coalesce(
+                func.sum(func.coalesce(func.length(DatasetRecord.file_content), DatasetRecord.size_bytes, 0)),
+                0,
+            )
+        )
+        .filter(DatasetRecord.owner_id == owner_id)
+        .scalar()
+        or 0
     )
-    experiments = db.query(ExperimentRecord).filter(ExperimentRecord.owner_id == owner_id).all()
-    exp_bytes = sum(
-        (len(e.artifact_data) if e.artifact_data is not None else 0)
-        for e in experiments
+    exp_bytes = (
+        db.query(
+            func.coalesce(
+                func.sum(func.coalesce(func.length(ExperimentRecord.artifact_data), 0)),
+                0,
+            )
+        )
+        .filter(ExperimentRecord.owner_id == owner_id)
+        .scalar()
+        or 0
     )
-    return dataset_bytes + exp_bytes
+    return int(dataset_bytes) + int(exp_bytes)
 
 
 def enforce_user_quota(owner_id: str, db: Session, incoming_bytes: int = 0, keep_dataset_id: Optional[str] = None):

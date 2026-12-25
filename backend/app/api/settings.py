@@ -117,12 +117,19 @@ def _experiment_api_accepts_time_series() -> bool:
 
 
 def _check_text_images_timeseries():
+    from app.core.config import LIGHT_MODE as current_light_mode
     from app.models.model_factory import check_package_importable
 
     text_ready = _module_available("app.preprocessing.pipeline")
-    pil_ok, _ = check_package_importable("PIL")
-    torch_ok, _ = check_package_importable("torch")
-    tv_ok, _ = check_package_importable("torchvision")
+    if current_light_mode:
+        # Use lightweight find_spec in light mode to avoid loading PyTorch (~150 MB) on capabilities check
+        pil_ok, pil_err = (_module_available("PIL"), "Package 'PIL' is not installed.")
+        torch_ok, torch_err = (_module_available("torch"), "Package 'torch' is not installed.")
+        tv_ok, tv_err = (_module_available("torchvision"), "Package 'torchvision' is not installed.")
+    else:
+        pil_ok, pil_err = check_package_importable("PIL")
+        torch_ok, torch_err = check_package_importable("torch")
+        tv_ok, tv_err = check_package_importable("torchvision") if torch_ok else (False, torch_err)
     image_ready = pil_ok and torch_ok and tv_ok
     time_series_ready = _experiment_api_accepts_time_series()
     fully_available = text_ready and image_ready and time_series_ready
@@ -136,9 +143,23 @@ def _check_text_images_timeseries():
     else:
         note_parts.append("Time-series forecasting is not accepted by the experiment API.")
     if image_ready:
-        note_parts.append("ResNet-18 image embeddings are available.")
+        if current_light_mode:
+            note_parts.append("ResNet-18 image embeddings are available (capped at 100 images per run in light mode).")
+        else:
+            note_parts.append("ResNet-18 image embeddings are available.")
     else:
-        note_parts.append("Image embeddings require Pillow and torchvision.")
+        missing_imgs = []
+        if not pil_ok:
+            missing_imgs.append("Pillow")
+        if not torch_ok:
+            missing_imgs.append("torch")
+        if not tv_ok:
+            missing_imgs.append("torchvision")
+        note_parts.append(
+            f"Image embeddings require {' and '.join(missing_imgs)}."
+            if missing_imgs
+            else f"Image embeddings unavailable ({pil_err or torch_err or tv_err})."
+        )
     if _module_available("sentence_transformers"):
         note_parts.append("Sentence-transformers is installed for optional text embeddings.")
     return {
@@ -208,11 +229,13 @@ def _check_kaggle():
 
 
 def _check_synthetic_data():
+    from app.core.config import LIGHT_MODE as current_light_mode
+
     route_ready = _has_route(datasets.router, "/api/datasets/{dataset_id}/synthesize")
     imblearn_ready = _module_available("imblearn")
     sdv_ready = _module_available("sdv")
     available = route_ready and callable(getattr(datasets, "_make_bootstrap", None))
-    if LIGHT_MODE:
+    if current_light_mode:
         note = "Bootstrap generation is available."
         note += " SMOTE is available." if imblearn_ready else " SMOTE requires imbalanced-learn."
         note += " CTGAN is not available in light mode."
@@ -237,16 +260,22 @@ def _check_synthetic_data():
 
 def _check_deep_models():
     from app.core.config import LIGHT_MODE as current_light_mode
-    from app.models.model_factory import check_package_importable
 
     if current_light_mode:
         return {
             "key": "deep_models",
             "label": "TabNet and FT-Transformer",
             "available": False,
-            "note": "Not available in light mode.",
+            "note": (
+                "Disabled in light mode to protect 512 MB free-tier memory. "
+                "PyTorch MLP, TabNet, and FT-Transformer are enabled when LIGHT_MODE=false on higher-memory environments; "
+                "classical ML models remain available."
+            ),
             "install": None,
         }
+
+    from app.models.model_factory import check_package_importable
+
     torch_ok, torch_err = check_package_importable("torch")
     tabnet_ok, tabnet_err = check_package_importable("pytorch_tabnet") if torch_ok else (False, torch_err)
     ft_ok, ft_err = check_package_importable("rtdl_revisiting_models") if torch_ok else (False, torch_err)

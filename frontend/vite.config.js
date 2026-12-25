@@ -12,8 +12,16 @@ export default defineConfig({
         timeout: 60000,
         proxyTimeout: 60000,
         configure: (proxy) => {
-          proxy.on('error', () => {
-            console.info('Waiting for backend on 127.0.0.1:8000');
+          proxy.on('proxyReq', (proxyReq) => {
+            // Avoid reusing stale keep-alive sockets across uvicorn workers or reloads (prevents ECONNRESET)
+            proxyReq.setHeader('Connection', 'close');
+          });
+          proxy.on('error', (err, _req, res) => {
+            console.info(`Waiting for backend on 127.0.0.1:8000 (${err?.code || 'unavailable'})`);
+            if (res && !res.headersSent && typeof res.writeHead === 'function') {
+              res.writeHead(502, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ detail: 'Server is starting, please wait...' }));
+            }
           });
         },
       },

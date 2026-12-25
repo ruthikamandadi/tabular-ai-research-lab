@@ -18,6 +18,14 @@ def parse_datetime(values: pd.Series) -> pd.Series:
         return pd.to_datetime(values, errors="coerce")
 
     non_null = values.notna()
+    if not non_null.any():
+        return pd.Series(pd.NaT, index=values.index, dtype="datetime64[ns]")
+
+    # Fast bail-out: strings without any digit cannot be calendar dates/timestamps
+    has_digits = values[non_null].astype(str).str.contains(r"\d", regex=True)
+    if not has_digits.any():
+        return pd.Series(pd.NaT, index=values.index, dtype="datetime64[ns]")
+
     for date_format in COMMON_DATETIME_FORMATS:
         parsed = pd.to_datetime(values, format=date_format, errors="coerce")
         if parsed[non_null].notna().all():

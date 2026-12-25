@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useLocation } from 'react-router-dom';
-import { listExperiments, getExperimentResults, deleteExperiment } from '../services/api';
+import { listExperiments, getExperimentResults, deleteExperiment, retryOnWakeup } from '../services/api';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell } from 'recharts';
 import { Activity, Trash2, RefreshCw, Download, CheckCircle, AlertCircle, Clock, ChevronDown, ChevronUp, ExternalLink } from 'lucide-react';
 import { LineChart, Line, Legend } from 'recharts';
@@ -11,6 +11,8 @@ const STATUS_COLORS = {
   completed: 'badge-green',
   failed: 'badge-red',
   'failed: server restarted': 'badge-red',
+  skipped: 'badge-yellow',
+  cancelled: 'badge-yellow',
   running: 'badge-blue',
   pending: 'badge-yellow',
 };
@@ -93,6 +95,11 @@ function ExperimentRow({ exp, onDelete, isHighlighted, isSelected, onToggleSelec
                     <div className="mt-3 text-xs text-slate-400">
                       Features: {exp.n_features} · Train: {exp.n_train_rows?.toLocaleString()} · Test: {exp.n_test_rows?.toLocaleString()}
                     </div>
+                    {exp.sampling_info?.applied && (
+                      <div className="mt-2 rounded border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-800">
+                        {exp.sampling_info.reason}
+                      </div>
+                    )}
                   </div>
                   {exp.training_history?.length > 0 && (
                     <div>
@@ -158,7 +165,7 @@ export default function Experiments() {
   const refresh = () => {
     setLoading(true);
     setError('');
-    listExperiments().then(r => setExperiments(r.data)).catch(e => setError(e.message)).finally(() => setLoading(false));
+    retryOnWakeup(() => listExperiments()).then(r => setExperiments(r.data)).catch(e => setError(e.message)).finally(() => setLoading(false));
   };
 
   useEffect(() => { refresh(); }, []);
@@ -168,7 +175,13 @@ export default function Experiments() {
     try { await deleteExperiment(id); refresh(); } catch (e) { alert(e.message); }
   };
 
-  const filtered = experiments.filter(e => filterStatus === 'all' || e.status === filterStatus);
+  const filtered = experiments.filter(e => (
+    filterStatus === 'all'
+      ? true
+      : filterStatus === 'failed'
+      ? e.status?.startsWith('failed')
+      : e.status === filterStatus
+  ));
 
   // Comparison chart for completed experiments with same task
   const completed = filtered.filter(e => e.status === 'completed');
@@ -180,7 +193,7 @@ export default function Experiments() {
   })() : null;
 
   const chartData = completed
-    .filter(e => e.metrics?.[primaryMetric] != null)
+    .filter(e => typeof e.metrics?.[primaryMetric] === 'number' && Number.isFinite(e.metrics[primaryMetric]))
     .map(e => ({ name: e.model_name, value: parseFloat(e.metrics[primaryMetric].toFixed(4)), id: e.id }))
     .sort((a, b) => (primaryMetric === 'rmse' ? a.value - b.value : b.value - a.value));
 
@@ -194,6 +207,8 @@ export default function Experiments() {
         <button onClick={refresh} className="btn-secondary"><RefreshCw size={14} /> Refresh</button>
       </div>
 
+      {error && <div className="error-box mb-4"><AlertCircle size={14} />{error}</div>}
+
       {chartData.length > 1 && (
         <div className="card mb-6">
           <div className="flex items-center justify-between mb-3">
@@ -203,7 +218,6 @@ export default function Experiments() {
                 <Download size={12} /> Export Comparison CSV
               </a>
             )}
-            {error && <div className="error-box mb-4"><AlertCircle size={14} />{error}</div>}
           </div>
           <ResponsiveContainer width="100%" height={200}>
             <BarChart data={chartData} layout="vertical">
@@ -225,13 +239,20 @@ export default function Experiments() {
       )}
 
       {/* Filters */}
-      <div className="flex gap-3 mb-4">
-        {['all', 'completed', 'running', 'failed', 'pending'].map(s => (
-          <button key={s} onClick={() => setFilterStatus(s)}
-            className={`px-3 py-1.5 rounded-full text-xs font-medium transition-all ${filterStatus === s ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}`}>
-            {s === 'all' ? `All (${experiments.length})` : `${s} (${experiments.filter(e => e.status === s).length})`}
-          </button>
-        ))}
+      <div className="flex flex-wrap gap-3 mb-4">
+        {['all', 'completed', 'running', 'failed', 'skipped', 'cancelled', 'pending'].map(s => {
+          const count = s === 'all'
+            ? experiments.length
+            : s === 'failed'
+            ? experiments.filter(e => e.status?.startsWith('failed')).length
+            : experiments.filter(e => e.status === s).length;
+          return (
+            <button key={s} onClick={() => setFilterStatus(s)}
+              className={`px-3 py-1.5 rounded-full text-xs font-medium transition-all ${filterStatus === s ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}`}>
+              {s === 'all' ? `All (${count})` : `${s} (${count})`}
+            </button>
+          );
+        })}
       </div>
 
       <div className="card">

@@ -93,7 +93,7 @@ function StepCard({ num, title, desc, done, onClick, btnText }) {
 
 export default function Overview() {
   const navigate = useNavigate();
-  const { selectedDataset, setSelectedDataset, setTargetColumn, setTaskType, setPreprocessingConfig } = useApp();
+  const { selectedDataset, setSelectedDataset, setTargetColumn, setTaskType, setTargetConfirmed, setPreprocessingConfig } = useApp();
   const [stats, setStats] = useState({ datasets: 0, experiments: 0, completed: 0, bestScore: null });
   const [backendOk, setBackendOk] = useState(null);
   const [sampleDatasets, setSampleDatasets] = useState([]);
@@ -118,16 +118,19 @@ export default function Overview() {
     });
   };
 
-  const pollHealth = useCallback(async () => {
+  const pollHealth = useCallback(async (isCancelled = () => false) => {
     setBackendOk(null);
     for (let retry = 0; retry <= 20; retry += 1) {
+      if (isCancelled()) return;
       try {
         await checkHealth();
+        if (isCancelled()) return;
         setBackendOk(true);
         refreshStats().catch(() => {});
-        listSampleDatasets().then(r => setSampleDatasets(r.data)).catch(() => {});
+        listSampleDatasets().then(r => { if (!isCancelled()) setSampleDatasets(r.data); }).catch(() => {});
         return;
       } catch {
+        if (isCancelled()) return;
         if (retry === 20) {
           setBackendOk(false);
           return;
@@ -139,7 +142,7 @@ export default function Overview() {
 
   useEffect(() => {
     let cancelled = false;
-    pollHealth();
+    pollHealth(() => cancelled);
     return () => {
       cancelled = true;
     };
@@ -180,8 +183,8 @@ export default function Overview() {
           status = response.data;
           const trainingProgress = Number(status.progress || 0);
           setDemoProgress(Math.min(94, percentBase + Math.round(trainingProgress * 0.4)));
-          if (status.status === 'failed') {
-            throw new Error(status.message || `${model.model_id} training failed.`);
+          if (status.status?.startsWith('failed') || status.status === 'skipped' || status.status === 'cancelled') {
+            throw new Error(status.error || status.message || `${model.model_id} training ${status.status}.`);
           }
           if (Date.now() > deadline) {
             throw new Error(`${model.model_id} training did not finish within 3 minutes.`);
@@ -221,6 +224,7 @@ export default function Overview() {
       setSelectedDataset(r.data);
       setTargetColumn('sales');
       setTaskType('time_series');
+      setTargetConfirmed(true);
       setPreprocessingConfig(prev => ({
         ...prev,
         time_series_date_column: 'date',

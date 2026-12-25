@@ -6,6 +6,7 @@ import {
   predictCsv,
   getPredictionHistory,
   getAllPredictionHistory,
+  retryOnWakeup,
 } from '../services/api';
 import { Zap, AlertCircle, Upload, CheckCircle, Info, Clock } from 'lucide-react';
 import HelpTooltip from '../components/HelpTooltip';
@@ -44,14 +45,17 @@ export default function Predictions() {
   const [historyScope, setHistoryScope] = useState('all');
 
   useEffect(() => {
-    listExperiments()
+    let cancelled = false;
+    retryOnWakeup(() => listExperiments(), { isCancelled: () => cancelled })
       .then(r => {
+        if (cancelled) return;
         const done = r.data.filter(e => e.status === 'completed');
         setExperiments(done);
         if (done.length > 0) setSelectedExpId(done[0].id);
       })
-      .catch(e => setError(e.message))
-      .finally(() => setExperimentsLoading(false));
+      .catch(e => { if (!cancelled) setError(e.message); })
+      .finally(() => { if (!cancelled) setExperimentsLoading(false); });
+    return () => { cancelled = true; };
   }, []);
 
   const loadHistory = useCallback(async (expId, scope = historyScope) => {

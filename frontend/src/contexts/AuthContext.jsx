@@ -24,7 +24,7 @@ export function AuthProvider({ children }) {
         setUser(null);
       } else {
         // Network error, timeout, 502, 503, 504: NEVER log out or redirect
-        setUser((prev) => prev || { email: "user@research.lab" });
+        setUser((prev) => prev || { email: "user@research.lab", _pendingSessionCheck: true });
       }
     } finally {
       setAuthLoading(false);
@@ -34,6 +34,36 @@ export function AuthProvider({ children }) {
   useEffect(() => {
     checkSession();
   }, [checkSession]);
+
+  useEffect(() => {
+    if (!user?._pendingSessionCheck) return undefined;
+    let cancelled = false;
+    let attempts = 0;
+    const timer = window.setInterval(async () => {
+      if (cancelled || attempts >= 20) {
+        window.clearInterval(timer);
+        return;
+      }
+      attempts += 1;
+      try {
+        const res = await authApi.get("/auth/me");
+        if (!cancelled && res.data?.user) {
+          setUser(res.data.user);
+          window.clearInterval(timer);
+        }
+      } catch (err) {
+        if (err.response?.status === 401 && !cancelled) {
+          clearStoredToken();
+          setUser(null);
+          window.clearInterval(timer);
+        }
+      }
+    }, 4000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [user]);
 
   useEffect(() => {
     const handleUnauthorized = () => {

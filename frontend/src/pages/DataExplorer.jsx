@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useApp } from '../contexts/AppContext';
-import { getDatasetProfile, getDatasetPreview, listDatasets } from '../services/api';
+import { getDatasetProfile, getDatasetPreview, listDatasets, retryOnWakeup } from '../services/api';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell } from 'recharts';
 import { AlertCircle, AlertTriangle, Database, Search, RefreshCw } from 'lucide-react';
 import HelpTooltip from '../components/HelpTooltip';
@@ -38,7 +38,12 @@ export default function DataExplorer() {
   const [activeTab, setActiveTab] = useState('overview');
 
   useEffect(() => {
-    listDatasets().then(r => setDatasets(r.data)).catch(e => setError(e.message)).finally(() => setDatasetsLoading(false));
+    let cancelled = false;
+    retryOnWakeup(() => listDatasets(), { isCancelled: () => cancelled })
+      .then(r => { if (!cancelled) setDatasets(r.data); })
+      .catch(e => { if (!cancelled) setError(e.message); })
+      .finally(() => { if (!cancelled) setDatasetsLoading(false); });
+    return () => { cancelled = true; };
   }, []);
 
   useEffect(() => {

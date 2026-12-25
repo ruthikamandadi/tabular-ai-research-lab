@@ -70,6 +70,7 @@ def _build_html_report(exp: ExperimentRecord) -> str:
   <li><strong>Test Rows:</strong> {exp.n_test_rows or 'N/A'}</li>
   <li><strong>Features after Preprocessing:</strong> {exp.n_features or 'N/A'}</li>
   <li><strong>Random Seed:</strong> {exp.random_seed}</li>
+  <li><strong>Sampling:</strong> {exp.sampling_info.get('reason') if isinstance(exp.sampling_info, dict) and exp.sampling_info.get('applied') else 'Full training split used (no model-level subsampling)'}</li>
 </ul>
 
 <h2>2. Model Configuration</h2>
@@ -137,7 +138,7 @@ def get_html_report(experiment_id: str, request: Request, db: Session = Depends(
 
 @router.get("/{experiment_id}/json")
 def get_json_report(experiment_id: str, request: Request, db: Session = Depends(get_db)):
-    from app.api.experiments import _serialize_experiment
+    from app.api.experiments import _serialize_experiment, _sanitize_for_json
     record = db.query(ExperimentRecord).filter(
         ExperimentRecord.id == experiment_id,
         ExperimentRecord.owner_id == request_user_id(request),
@@ -146,7 +147,7 @@ def get_json_report(experiment_id: str, request: Request, db: Session = Depends(
         raise HTTPException(404, "Experiment not found.")
 
     if record.report_json:
-        data = record.report_json
+        data = _sanitize_for_json(record.report_json)
     else:
         data = _serialize_experiment(record)
         record.report_json = data

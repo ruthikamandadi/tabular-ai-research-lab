@@ -22,7 +22,7 @@ import pandas as pd
 from fastapi import APIRouter, UploadFile, File, HTTPException, Depends, Query, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from app.core.database import get_db, SessionLocal, DatasetRecord, enforce_user_quota
 from app.core.config import UPLOADS_DIR, SAMPLE_DIR, MAX_UPLOAD_MB, MAX_SYNTHETIC_ROWS, LIGHT_MODE
@@ -155,8 +155,10 @@ def list_datasets(
     offset: Optional[int] = Query(None, ge=0),
     db: Session = Depends(get_db),
 ):
-    query = db.query(DatasetRecord).filter(
-        DatasetRecord.owner_id == request_user_id(request),
+    query = (
+        db.query(DatasetRecord)
+        .options(defer(DatasetRecord.file_content))
+        .filter(DatasetRecord.owner_id == request_user_id(request))
     )
     if q and q.strip():
         search_term = f"%{q.strip()}%"
@@ -571,16 +573,30 @@ def _validate_target(df: pd.DataFrame, target_column: str, task_type: Optional[s
 
     from app.preprocessing.pipeline import _is_identifier_name
 
-    target = df[target_column]
-    unique_count = target.nunique(dropna=True)
-    unique_ratio = unique_count / max(len(target), 1)
-    is_numeric = pd.api.types.is_numeric_dtype(target)
+    raw_target = df[target_column].dropna()
+    is_numeric = pd.api.types.is_numeric_dtype(df[target_column])
+    target = (
+        raw_target
+        if (is_numeric or pd.api.types.is_bool_dtype(df[target_column]))
+        else raw_target.astype(str).str.strip()
+    )
+    unique_count = int(target.nunique(dropna=True))
+    unique_ratio = unique_count / max(len(df[target_column]), 1)
     if _is_identifier_name(target_column) or (not is_numeric and unique_ratio > 0.95):
         raise HTTPException(400, f"Target column '{target_column}' appears to be an identifier.")
 
-    if task_type in ("binary_classification", "multiclass_classification"):
+    if task_type == "binary_classification":
+        if unique_count != 2:
+            raise HTTPException(
+                400,
+                f"Binary classification requires exactly 2 target classes, but '{target_column}' has {unique_count} unique classes. Select Multiclass Classification instead.",
+            )
+    elif task_type == "multiclass_classification":
         if not 2 <= unique_count <= 50:
-            raise HTTPException(400, "Classification target must have between 2 and 50 unique values.")
+            raise HTTPException(
+                400,
+                f"Multiclass classification requires between 2 and 50 unique values, but '{target_column}' has {unique_count}.",
+            )
     elif task_type in ("regression", "time_series") and not is_numeric:
         label = "Time-series" if task_type == "time_series" else "Regression"
         raise HTTPException(400, f"{label} target must contain numeric values.")

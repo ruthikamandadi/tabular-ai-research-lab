@@ -2,6 +2,7 @@
 Model implementations: Traditional ML + PyTorch MLP.
 All models implement a common interface: fit, predict, predict_proba, save, load.
 """
+import os
 import numpy as np
 import time
 import joblib
@@ -82,6 +83,12 @@ def _load_torch():
         optim = optim_module
         DataLoader = data_loader
         TensorDataset = tensor_dataset
+        try:
+            # Cap CPU threads so deep learning doesn't starve FastAPI/Uvicorn
+            cpu_threads = min(4, max(1, (os.cpu_count() or 2) // 2))
+            torch.set_num_threads(cpu_threads)
+        except Exception:
+            pass
     return torch
 
 
@@ -312,29 +319,35 @@ class PyTorchMLPWrapper:
 
     def predict(self, X: np.ndarray) -> np.ndarray:
         self.model.eval()
-        X_t = torch.tensor(X, dtype=torch.float32).to(self.device)
+        preds = []
         with torch.no_grad():
-            out = self.model(X_t)
-            if self.task_type == "binary_classification":
-                probs = torch.sigmoid(out).cpu().numpy().flatten()
-                return (probs >= 0.5).astype(int)
-            elif self.task_type == "multiclass_classification":
-                return torch.argmax(out, dim=1).cpu().numpy()
-            else:
-                return out.cpu().numpy().flatten()
+            for start in range(0, len(X), 2048):
+                X_t = torch.tensor(X[start:start + 2048], dtype=torch.float32).to(self.device)
+                out = self.model(X_t)
+                if self.task_type == "binary_classification":
+                    probs = torch.sigmoid(out).cpu().numpy().flatten()
+                    preds.append((probs >= 0.5).astype(int))
+                elif self.task_type == "multiclass_classification":
+                    preds.append(torch.argmax(out, dim=1).cpu().numpy())
+                else:
+                    preds.append(out.cpu().numpy().flatten())
+        return np.concatenate(preds) if preds else np.array([])
 
     def predict_proba(self, X: np.ndarray) -> Optional[np.ndarray]:
+        if self.task_type not in ("binary_classification", "multiclass_classification"):
+            return None
         self.model.eval()
-        X_t = torch.tensor(X, dtype=torch.float32).to(self.device)
+        batches = []
         with torch.no_grad():
-            out = self.model(X_t)
-            if self.task_type == "binary_classification":
-                probs = torch.sigmoid(out).cpu().numpy().flatten()
-                return np.stack([1 - probs, probs], axis=1)
-            elif self.task_type == "multiclass_classification":
-                probs = torch.softmax(out, dim=1).cpu().numpy()
-                return probs
-        return None
+            for start in range(0, len(X), 2048):
+                X_t = torch.tensor(X[start:start + 2048], dtype=torch.float32).to(self.device)
+                out = self.model(X_t)
+                if self.task_type == "binary_classification":
+                    probs = torch.sigmoid(out).cpu().numpy().flatten()
+                    batches.append(np.stack([1 - probs, probs], axis=1))
+                else:
+                    batches.append(torch.softmax(out, dim=1).cpu().numpy())
+        return np.vstack(batches) if batches else np.empty((0, 2))
 
     def feature_importances(self) -> Optional[np.ndarray]:
         # MLP doesn't have built-in importances; handled by explainability via permutation
@@ -442,6 +455,7 @@ class TabNetModelWrapper:
             patience=int(self.config.get("patience", 10)),
             batch_size=effective_batch_size,
             virtual_batch_size=virtual_batch_size,
+            num_workers=0,
             drop_last=drop_last,
             callbacks=[callback],
         )
@@ -582,22 +596,27 @@ class FTTransformerModelWrapper:
     def predict(self, X):
         _load_torch()
         self.model.eval()
+        preds = []
         with torch.no_grad():
-            logits = self._forward(torch.tensor(np.asarray(X), dtype=torch.float32).to(self.device))
-        if self.task_type not in ("regression", "time_series"):
-            return logits.argmax(dim=1).cpu().numpy()
-        return logits.squeeze(-1).cpu().numpy()
+            for start in range(0, len(X), 2048):
+                logits = self._forward(torch.tensor(np.asarray(X[start:start + 2048]), dtype=torch.float32).to(self.device))
+                if self.task_type not in ("regression", "time_series"):
+                    preds.append(logits.argmax(dim=1).cpu().numpy())
+                else:
+                    preds.append(logits.squeeze(-1).cpu().numpy())
+        return np.concatenate(preds) if preds else np.array([])
 
     def predict_proba(self, X):
         if self.task_type in ("regression", "time_series"):
             return None
         _load_torch()
         self.model.eval()
+        batches = []
         with torch.no_grad():
-            logits = self._forward(torch.tensor(np.asarray(X), dtype=torch.float32).to(self.device))
-        probabilities = torch.softmax(logits, dim=1)
-        probabilities = probabilities.cpu().numpy()
-        return probabilities
+            for start in range(0, len(X), 2048):
+                logits = self._forward(torch.tensor(np.asarray(X[start:start + 2048]), dtype=torch.float32).to(self.device))
+                batches.append(torch.softmax(logits, dim=1).cpu().numpy())
+        return np.vstack(batches) if batches else np.empty((0, self.classes))
 
     def feature_importances(self):
         return None
@@ -646,6 +665,17 @@ def get_available_models() -> List[Dict]:
             ],
         },
         {
+            "id": "decision_tree",
+            "name": "Decision Tree",
+            "description": "Interpretable tree model supporting classification, regression, and time-series forecasting.",
+            "tasks": ["binary_classification", "multiclass_classification", "regression", "time_series"],
+            "type": "sklearn",
+            "params": [
+                {"name": "max_depth", "label": "Max Depth", "type": "int", "default": 10, "min": 1, "max": 50},
+                {"name": "min_samples_split", "label": "Min Samples Split", "type": "int", "default": 2, "min": 2, "max": 20},
+            ],
+        },
+        {
             "id": "knn",
             "name": "K-Nearest Neighbors",
             "description": "Distance-based model for classification and regression.",
@@ -654,6 +684,7 @@ def get_available_models() -> List[Dict]:
             "params": [
                 {"name": "n_neighbors", "label": "Neighbors", "type": "int", "default": 5, "min": 1, "max": 50},
                 {"name": "weights", "label": "Weights (uniform or distance)", "type": "string", "default": "uniform"},
+                {"name": "max_train_rows", "label": "Max Training Rows (sampling threshold)", "type": "int", "default": 10000, "min": 500, "max": 50000},
             ],
         },
         {
@@ -710,6 +741,52 @@ def get_available_models() -> List[Dict]:
                 {"name": "subsample", "label": "Subsample", "type": "float", "default": 0.8, "min": 0.1, "max": 1.0},
             ],
         })
+    from app.core.config import LIGHT_MODE
+
+    if LIGHT_MODE:
+        deep_tasks = ["binary_classification", "multiclass_classification", "regression", "time_series"]
+        models = [m for m in models if m["id"] != "pytorch_mlp"]
+        models.append({
+            "id": "pytorch_mlp",
+            "name": "Neural Network (MLP)",
+            "description": "Configurable multi-layer perceptron. Trained with PyTorch, supports early stopping.",
+            "tasks": deep_tasks,
+            "type": "pytorch",
+            "disabled": True,
+            "disabled_reason": "Not available in light mode",
+            "params": [
+                {"name": "hidden_layers", "label": "Hidden Layers (comma-separated sizes)", "type": "list_int", "default": [128, 64]},
+                {"name": "learning_rate", "label": "Learning Rate", "type": "float", "default": 0.001, "min": 0.00001, "max": 0.1},
+                {"name": "epochs", "label": "Max Epochs", "type": "int", "default": 50, "min": 5, "max": 200},
+                {"name": "batch_size", "label": "Batch Size", "type": "int", "default": 64, "min": 16, "max": 512},
+                {"name": "dropout", "label": "Dropout Rate", "type": "float", "default": 0.2, "min": 0.0, "max": 0.5},
+                {"name": "patience", "label": "Early Stopping Patience", "type": "int", "default": 10, "min": 3, "max": 30},
+            ],
+        })
+        if importlib.util.find_spec("pytorch_tabnet") is not None:
+            models.append({
+                "id": "tabnet",
+                "name": "TabNet",
+                "description": "Attentive neural network for tabular data with validation-based early stopping.",
+                "tasks": deep_tasks,
+                "type": "pytorch",
+                "disabled": True,
+                "disabled_reason": "Not available in light mode",
+                "params": [],
+            })
+        if importlib.util.find_spec("rtdl_revisiting_models") is not None:
+            models.append({
+                "id": "ft_transformer",
+                "name": "FT-Transformer",
+                "description": "Feature-tokenizing Transformer for tabular classification and regression.",
+                "tasks": deep_tasks,
+                "type": "pytorch",
+                "disabled": True,
+                "disabled_reason": "Not available in light mode",
+                "params": [],
+            })
+        return models
+
     torch_ok = is_torch_available()
     tabnet_ok = is_tabnet_available()
     ft_ok = is_ft_transformer_available()
@@ -757,14 +834,13 @@ def get_available_models() -> List[Dict]:
                 ],
             })
 
-    from app.core.config import LIGHT_MODE
-    if LIGHT_MODE:
-        for m in models:
-            if m["id"] in {"pytorch_mlp", "tabnet", "ft_transformer"}:
-                m["disabled"] = True
-                m["disabled_reason"] = "Not available in light mode"
-
     return models
+
+
+def _default_n_jobs(light_mode: bool) -> int:
+    if light_mode:
+        return 1
+    return min(4, max(1, (os.cpu_count() or 2) // 2))
 
 
 def build_model(model_id: str, task_type: str, model_config: Dict[str, Any]):
@@ -782,8 +858,10 @@ def build_model(model_id: str, task_type: str, model_config: Dict[str, Any]):
     )
     from sklearn.linear_model import LinearRegression, LogisticRegression
     from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
+    from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 
     seed = model_config.get("random_seed", 42)
+    safe_n_jobs = _default_n_jobs(LIGHT_MODE)
 
     if model_id == "linear_regression":
         fit_intercept = bool(model_config.get("fit_intercept", True))
@@ -798,35 +876,43 @@ def build_model(model_id: str, task_type: str, model_config: Dict[str, Any]):
         )
         return SklearnModelWrapper(est, task_type)
 
+    elif model_id == "decision_tree":
+        max_d = int(model_config.get("max_depth", 10)) if model_config.get("max_depth") else None
+        if LIGHT_MODE:
+            max_d = 12 if max_d is None else min(12, max_d)
+        min_split = int(model_config.get("min_samples_split", 2))
+        if task_type in ("regression", "time_series"):
+            est = DecisionTreeRegressor(max_depth=max_d, min_samples_split=min_split, random_state=seed)
+        else:
+            est = DecisionTreeClassifier(max_depth=max_d, min_samples_split=min_split, random_state=seed)
+        return SklearnModelWrapper(est, task_type)
+
     elif model_id == "knn":
         neighbors = int(model_config.get("n_neighbors", 5))
         weights = model_config.get("weights", "uniform")
         if weights not in ("uniform", "distance"):
             raise ValueError("KNN weights must be 'uniform' or 'distance'.")
-        n_jobs = 1 if LIGHT_MODE else -1
         estimator = (
-            KNeighborsRegressor(n_neighbors=neighbors, weights=weights, n_jobs=n_jobs)
+            KNeighborsRegressor(n_neighbors=neighbors, weights=weights, n_jobs=safe_n_jobs)
             if task_type in ("regression", "time_series")
-            else KNeighborsClassifier(n_neighbors=neighbors, weights=weights, n_jobs=n_jobs)
+            else KNeighborsClassifier(n_neighbors=neighbors, weights=weights, n_jobs=safe_n_jobs)
         )
         return SklearnModelWrapper(estimator, task_type)
 
     elif model_id == "random_forest":
         n_est = int(model_config.get("n_estimators", 100))
         max_d = int(model_config.get("max_depth", 10)) if model_config.get("max_depth") else None
-        n_jobs = -1
         if LIGHT_MODE:
             n_est = min(100, n_est)
             max_d = 12 if max_d is None else min(12, max_d)
-            n_jobs = 1
         if task_type in ("regression", "time_series"):
             est = RandomForestRegressor(n_estimators=n_est, max_depth=max_d,
                                         min_samples_split=int(model_config.get("min_samples_split", 2)),
-                                        random_state=seed, n_jobs=n_jobs)
+                                        random_state=seed, n_jobs=safe_n_jobs)
         else:
             est = RandomForestClassifier(n_estimators=n_est, max_depth=max_d,
                                           min_samples_split=int(model_config.get("min_samples_split", 2)),
-                                          random_state=seed, n_jobs=n_jobs)
+                                          random_state=seed, n_jobs=safe_n_jobs)
         return SklearnModelWrapper(est, task_type)
 
     elif model_id == "gradient_boosting":
@@ -847,7 +933,6 @@ def build_model(model_id: str, task_type: str, model_config: Dict[str, Any]):
         import xgboost as xgb
 
         n_est = int(model_config.get("n_estimators", 100))
-        n_jobs = 1 if LIGHT_MODE else -1
         if LIGHT_MODE:
             n_est = min(100, n_est)
         max_d = int(model_config.get("max_depth", 6))
@@ -857,16 +942,16 @@ def build_model(model_id: str, task_type: str, model_config: Dict[str, Any]):
             est = xgb.XGBClassifier(n_estimators=n_est, max_depth=max_d, learning_rate=lr,
                                      subsample=subsample, random_state=seed,
                                      use_label_encoder=False, eval_metric="logloss", verbosity=0,
-                                     n_jobs=n_jobs)
+                                     n_jobs=safe_n_jobs)
         elif task_type == "multiclass_classification":
             est = xgb.XGBClassifier(n_estimators=n_est, max_depth=max_d, learning_rate=lr,
                                      subsample=subsample, random_state=seed,
                                      objective="multi:softprob", verbosity=0,
-                                     n_jobs=n_jobs)
+                                     n_jobs=safe_n_jobs)
         else:
             est = xgb.XGBRegressor(n_estimators=n_est, max_depth=max_d, learning_rate=lr,
                                     subsample=subsample, random_state=seed, verbosity=0,
-                                    n_jobs=n_jobs)
+                                    n_jobs=safe_n_jobs)
         return SklearnModelWrapper(est, task_type)
 
     elif model_id == "pytorch_mlp":

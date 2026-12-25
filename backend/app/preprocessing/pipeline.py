@@ -70,7 +70,12 @@ def detect_column_types(df: pd.DataFrame) -> Dict[str, str]:
             detected[column] = "image_path"
             continue
 
-        date_ratio = parse_datetime(values).notna().mean()
+        date_sample = values.head(50)
+        date_ratio = (
+            parse_datetime(date_sample).notna().mean()
+            if date_sample.str.contains(r"\d", regex=True).mean() >= 0.5
+            else 0.0
+        )
         if date_ratio >= 0.85 or any(token in name for token in ("date", "time", "timestamp")):
             detected[column] = "date"
             continue
@@ -157,6 +162,14 @@ class ImageEmbeddingTransformer(BaseEstimator, TransformerMixin):
         self._image_class = None
         self.sampled = False
         self.sampling_message = ""
+
+    def __getstate__(self):
+        # Never serialize 45MB ResNet-18 weights into preprocessor.pkl
+        state = self.__dict__.copy()
+        state["model"] = None
+        state["transformer"] = None
+        state["_image_class"] = None
+        return state
 
     def fit(self, X, y=None):
         return self
@@ -280,6 +293,13 @@ class ImageEmbeddingTransformer(BaseEstimator, TransformerMixin):
             mean_emb = embeddings[sampled_mask].mean(axis=0)
             embeddings[~sampled_mask] = mean_emb
 
+        # Release ResNet-18 weights immediately to keep memory low
+        self.model = None
+        self.transformer = None
+        self._image_class = None
+        import gc
+        gc.collect()
+
         return embeddings
 
     def get_feature_names_out(self, input_features=None):
@@ -322,6 +342,15 @@ def build_preprocessing_pipeline(
         raise ValueError(f"Unsupported column type override(s): {sorted(invalid_types)}")
 
     warnings_list = []
+    if target_col not in df.columns:
+        raise ValueError(f"Target column '{target_col}' not found in dataset.")
+
+    # Drop rows missing the target before encoding/splitting so NaN never becomes a synthetic class
+    missing_target_rows = int(df[target_col].isna().sum())
+    if missing_target_rows > 0:
+        df = df.dropna(subset=[target_col]).reset_index(drop=True)
+        warnings_list.append(f"Dropped {missing_target_rows} row(s) with missing values in target column '{target_col}'.")
+
     calendar_cols = []
     date_col = config.get("time_series_date_column")
     is_time_series = task_type in ("time_series", "time_series_forecasting")
@@ -418,8 +447,21 @@ def build_preprocessing_pipeline(
     class_names = None
     if task_type in ("binary_classification", "multiclass_classification"):
         label_encoder = LabelEncoder()
-        y_encoded = pd.Series(label_encoder.fit_transform(y.astype(str)), index=y.index)
+        y_values = (
+            y if (pd.api.types.is_numeric_dtype(y) or pd.api.types.is_bool_dtype(y))
+            else y.astype(str).str.strip()
+        )
+        y_encoded = pd.Series(label_encoder.fit_transform(y_values.astype(str)), index=y.index)
         class_names = [str(c) for c in label_encoder.classes_]
+        if task_type == "binary_classification" and len(class_names) != 2:
+            raise ValueError(
+                f"Binary classification requires exactly 2 target classes, but '{target_col}' has "
+                f"{len(class_names)} unique classes. Select Multiclass Classification instead."
+            )
+        if task_type == "multiclass_classification" and not (2 <= len(class_names) <= 50):
+            raise ValueError(
+                f"Multiclass classification requires between 2 and 50 classes, but '{target_col}' has {len(class_names)}."
+            )
     else:
         y_encoded = pd.to_numeric(y, errors="coerce")
         if y_encoded.isna().any():
@@ -502,7 +544,9 @@ def build_preprocessing_pipeline(
     if date_features:
         transformers.append(("date", DateFeatureExtractor(), date_features))
     if image_features:
-        transformers.append(("image", ImageEmbeddingTransformer(batch_size=16, max_images=2000), image_features))
+        from app.core.config import LIGHT_MODE
+        img_cap = 100 if LIGHT_MODE else 2000
+        transformers.append(("image", ImageEmbeddingTransformer(batch_size=16, max_images=img_cap), image_features))
 
     if not transformers:
         if skipped_image_cols:
